@@ -1,0 +1,26 @@
+[Unit]
+Description=PocketDrive Self-Hosted Storage Server (Linux ARM64 / x64)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pocketdrive
+Group=pocketdrive
+WorkingDirectory=/opt/pocketdrive
+ExecStart=/usr/bin/node /opt/pocketdrive/server.js
+Restart=always
+RestartSec=3
+Environment=NODE_ENV=production
+Environment=PORT=8443
+Environment=DATA_DIR=/var/lib/pocketdrive
+EnvironmentFile=-/opt/pocketdrive/.env
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pocketdrive
+
+[Install]
+WantedBy=multi-user.target

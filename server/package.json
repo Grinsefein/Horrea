@@ -1,0 +1,31 @@
+{
+  "name": "pocketdrive-server",
+  "version": "1.1.0",
+  "description": "High-performance self-hosted Google Drive-compatible storage server for PocketDrive Android (Linux arm64 & x64)",
+  "type": "module",
+  "main": "server.js",
+  "os": [
+    "linux",
+    "darwin",
+    "win32"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ],
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test server.test.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "multer": "^1.4.5-lts.1",
+    "qrcode": "^1.5.4"
+  },
+  "optionalDependencies": {
+    "sharp": "^0.33.5"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}

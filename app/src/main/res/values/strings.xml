@@ -1,0 +1,36 @@
+<resources>
+    <string name="app_name">PocketDrive</string>
+    <string name="search_in_drive">Search in Drive</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_starred">Starred</string>
+    <string name="nav_shared">Shared</string>
+    <string name="nav_files">Files</string>
+    <string name="drawer_my_drive">My Drive</string>
+    <string name="drawer_recent">Recent</string>
+    <string name="drawer_offline">Offline</string>
+    <string name="drawer_trash">Trash</string>
+    <string name="drawer_sync_queue">Sync Queue</string>
+    <string name="drawer_server_hub">Self-Host Server</string>
+    <string name="drawer_storage">Storage</string>
+    <string name="action_new">New</string>
+    <string name="action_upload_media">Upload photos &amp; videos</string>
+    <string name="action_upload_file">Upload files</string>
+    <string name="action_new_folder">New folder</string>
+    <string name="action_new_note">New note</string>
+    <string name="action_scan_qr">Scan server QR</string>
+    <string name="mode_local_vault">Local Vault</string>
+    <string name="mode_self_hosted">Self-Hosted</string>
+    <string name="shortcut_new_note_short">New note</string>
+    <string name="shortcut_new_note_long">Create a Markdown note</string>
+    <string name="shortcut_upload_short">Upload</string>
+    <string name="shortcut_upload_long">Upload files to Drive</string>
+    <string name="shortcut_search_short">Search</string>
+    <string name="shortcut_search_long">Search files &amp; filters</string>
+    <string name="shortcut_offline_short">Offline</string>
+    <string name="shortcut_offline_long">Open offline files</string>
+    <string name="widget_description">Quick access to PocketDrive storage stats, notes, and uploads.</string>
+    <string name="widget_open_btn">Open</string>
+    <string name="widget_note_btn">Note</string>
+    <string name="widget_upload_btn">Upload</string>
+    <string name="widget_loading_summary">Loading vault…</string>
+</resources>

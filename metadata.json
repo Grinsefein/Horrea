@@ -1,0 +1,6 @@
+{
+  "name": "PocketDrive",
+  "description": "Self-hosted Google Drive-style Android client and Docker/Node.js storage server with offline caching, previews, and QR pairing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
