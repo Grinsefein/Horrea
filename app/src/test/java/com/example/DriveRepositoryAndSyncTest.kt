@@ -358,7 +358,9 @@ class DriveRepositoryAndSyncTest {
             "pocketdrive-server/Dockerfile",
             "pocketdrive-server/docker-compose.yml",
             "pocketdrive-server/.env.example",
-            "pocketdrive-server/README.md"
+            "pocketdrive-server/README.md",
+            "pocketdrive-server/contract.manifest.json",
+            "pocketdrive-server/src/app.ts"
         )
         expected.forEach { assertTrue("Missing $it in ZIP: $entryNames", it in entryNames) }
     }

@@ -56,52 +56,55 @@ PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 
+-- Team-owned Shared Drives
 CREATE TABLE drive (
-  id          BLOB PRIMARY KEY,
-  name        TEXT NOT NULL,
+  id         BLOB PRIMARY KEY,            -- UUIDv7 (16 bytes)
+  name       TEXT NOT NULL,
   quota_bytes INTEGER,
-  created_by  BLOB NOT NULL,
-  created_at  INTEGER NOT NULL,
+  created_by BLOB NOT NULL,
+  created_at INTEGER NOT NULL,
   modified_at INTEGER NOT NULL
 );
 
+-- Unified file / folder / shortcut tree
 CREATE TABLE node (
-  id               BLOB PRIMARY KEY,
-  parent_id        BLOB REFERENCES node(id),
-  drive_id         BLOB REFERENCES drive(id),
-  owner_id         BLOB NOT NULL,
-  kind             TEXT NOT NULL CHECK (kind IN ('folder','file','shortcut')),
-  name             TEXT NOT NULL,
-  path             TEXT NOT NULL,
-  mime             TEXT,
-  size             INTEGER NOT NULL DEFAULT 0,
-  current_version  BLOB,
-  target_id        BLOB REFERENCES node(id),
-  is_spam          INTEGER NOT NULL DEFAULT 0,
-  spam_at          INTEGER,
-  trashed_at       INTEGER,
-  quarantined_at   INTEGER,
-  e2ee_wrapped_key BLOB,
-  created_at       INTEGER NOT NULL,
-  modified_at      INTEGER NOT NULL,
-  modified_by      BLOB
+  id              BLOB PRIMARY KEY,       -- UUIDv7
+  parent_id       BLOB REFERENCES node(id),
+  drive_id        BLOB REFERENCES drive(id), -- NULL = personal drive
+  owner_id        BLOB NOT NULL,
+  kind            TEXT NOT NULL CHECK (kind IN ('folder','file','shortcut')),
+  name            TEXT NOT NULL,          -- duplicates allowed (Google Drive semantics)
+  path            TEXT NOT NULL,          -- materialized ancestor IDs: '/rootHex/aHex/bHex/'
+  mime            TEXT,
+  size            INTEGER NOT NULL DEFAULT 0,
+  current_version BLOB,
+  target_id       BLOB REFERENCES node(id), -- populated when kind = 'shortcut'
+  is_spam         INTEGER NOT NULL DEFAULT 0,
+  spam_at         INTEGER,
+  trashed_at      INTEGER,
+  quarantined_at  INTEGER,                -- set by ClamAV job if infected
+  e2ee_wrapped_key BLOB,                  -- optional XChaCha20-Poly1305 wrapped key
+  created_at      INTEGER NOT NULL,
+  modified_at     INTEGER NOT NULL,
+  modified_by     BLOB
 );
 CREATE INDEX node_parent ON node(parent_id, trashed_at, is_spam);
 CREATE INDEX node_path   ON node(path);
 CREATE INDEX node_drive  ON node(drive_id, parent_id);
 
+-- Content-addressed chunk deduplication layer
 CREATE TABLE chunk (
-  hash       BLOB PRIMARY KEY,
+  hash       BLOB PRIMARY KEY,            -- BLAKE3 (32 bytes)
   size       INTEGER NOT NULL,
   refcount   INTEGER NOT NULL,
   created_at INTEGER NOT NULL
 );
 
 CREATE TABLE version (
-  id           BLOB PRIMARY KEY,
+  id           BLOB PRIMARY KEY,          -- UUIDv7
   node_id      BLOB NOT NULL REFERENCES node(id),
   size         INTEGER NOT NULL,
-  root_hash    BLOB NOT NULL,
+  root_hash    BLOB NOT NULL,             -- whole-file BLAKE3 hash (instant dedup)
   created_by   BLOB,
   created_at   INTEGER NOT NULL,
   keep_forever INTEGER NOT NULL DEFAULT 0
@@ -116,6 +119,7 @@ CREATE TABLE version_chunk (
   PRIMARY KEY (version_id, idx)
 );
 
+-- ACL permissions (owner is stored on node.owner_id, never as a permission row)
 CREATE TABLE permission (
   node_id        BLOB NOT NULL REFERENCES node(id) ON DELETE CASCADE,
   principal_kind TEXT NOT NULL CHECK (principal_kind IN ('user','group')),
@@ -126,6 +130,7 @@ CREATE TABLE permission (
   PRIMARY KEY (node_id, principal_kind, principal_id)
 );
 
+-- Public link shares (128-bit random token, Argon2id optional password)
 CREATE TABLE link_share (
   token         TEXT PRIMARY KEY,
   node_id       BLOB NOT NULL REFERENCES node(id) ON DELETE CASCADE,
@@ -154,12 +159,12 @@ CREATE TABLE comment (
 CREATE INDEX comment_node ON comment(node_id, created_at ASC);
 
 CREATE TABLE change (
-  seq      INTEGER PRIMARY KEY AUTOINCREMENT,
-  node_id  BLOB NOT NULL,
+  seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+  node_id BLOB NOT NULL,
   drive_id BLOB,
-  kind     TEXT NOT NULL,
-  actor    BLOB,
-  ts       INTEGER NOT NULL
+  kind    TEXT NOT NULL,                  -- upsert | tombstone | drive_upsert | acl_change
+  actor   BLOB,
+  ts      INTEGER NOT NULL
 );
 
 CREATE TABLE activity (
@@ -167,11 +172,12 @@ CREATE TABLE activity (
   node_id BLOB NOT NULL,
   actor   BLOB,
   kind    TEXT NOT NULL,
-  meta    TEXT,
+  meta    TEXT,                           -- JSON payload
   ts      INTEGER NOT NULL
 );
 CREATE INDEX activity_node ON activity(node_id, ts DESC);
 
+-- Idempotency keys for flaky mobile writes (TTL 24h)
 CREATE TABLE idempotency_key (
   user_id    BLOB NOT NULL,
   key        TEXT NOT NULL,
@@ -181,17 +187,19 @@ CREATE TABLE idempotency_key (
   PRIMARY KEY (user_id, key)
 );
 
+-- Background job queue
 CREATE TABLE job_queue (
-  id           INTEGER PRIMARY KEY AUTOINCREMENT,
-  kind         TEXT NOT NULL,
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind        TEXT NOT NULL,              -- thumb | extract_text | av_scan | purge_trash | prune_versions | chunk_gc
   payload_json TEXT NOT NULL,
-  status       TEXT NOT NULL DEFAULT 'queued',
-  attempts     INTEGER NOT NULL DEFAULT 0,
-  run_after    INTEGER NOT NULL,
-  last_error   TEXT
+  status      TEXT NOT NULL DEFAULT 'queued',
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  run_after   INTEGER NOT NULL,
+  last_error  TEXT
 );
 CREATE INDEX job_ready ON job_queue(status, run_after);
 
+-- Full-text search index (name + extracted text)
 CREATE VIRTUAL TABLE node_fts USING fts5(
   node_id UNINDEXED,
   name,
@@ -214,32 +222,120 @@ END;
 
 ## 4. API Contract (`/api/drive/*`)
 
-Every error uses `{ "code", "message", "details" }`; every write accepts `Idempotency-Key`.
+### Standard Error Shape & Idempotency
+Every error returns:
+```json
+{ "code": "version_conflict", "message": "File was modified on another device.", "details": { "currentVersion": "..." } }
+```
+Every mutating request accepts `Idempotency-Key: <uuid>`; duplicate keys within 24h replay the exact stored response code and body without re-executing.
 
-- `GET /api/drive/nodes?parent=&driveId=&q=&type=&status=&sort=&cursor=`
-- `GET /api/drive/nodes/{id}`
-- `POST /api/drive/nodes` (folder or shortcut)
-- `PATCH /api/drive/nodes/{id}` (rename, move, star, spam, trash, restore)
-- `POST /api/drive/nodes/{id}/copy` (chunk-refcount copy)
-- `DELETE /api/drive/nodes/{id}` (permanent delete from trash/spam)
-- `POST / HEAD / PATCH /api/drive/uploads` (`tus` resumable + BLAKE3 instant dedup)
-- `GET /api/drive/files/{id}/content` (Range via `version_chunk.offset` + ETag)
-- `GET /api/drive/files/{id}/signed-url` (5-min HMAC on `FILES_ORIGIN_URL`)
-- `GET /api/drive/files/{id}/thumb?w=` (`libvips` / `ffmpeg` / `poppler`)
-- `GET / POST /api/drive/nodes/{id}/versions` (keep 100 or 30d unless `keep_forever`)
-- `GET / PUT /api/drive/nodes/{id}/shares` (ACLs + inheritance)
-- `PUT /api/drive/nodes/{id}/link` (Argon2id password + role + expiry)
-- `GET / POST /api/drive/drives` (Shared Drives)
-- `GET / POST /api/drive/nodes/{id}/comments`
-- `GET /api/drive/nodes/{id}/activity`
-- `GET /api/drive/changes?cursor=` + `WS /api/events`
+### Endpoints
+
+| Method & Path | Purpose |
+| :--- | :--- |
+| `GET /api/drive/nodes?parent=&driveId=&q=&type=&status=&sort=&cursor=` | List or FTS5 search; keyset cursor pagination (50/page) |
+| `GET /api/drive/nodes/{id}` | Single node with owner, size, `effectiveRole`, inherited source |
+| `POST /api/drive/nodes` | Create folder or shortcut (`kind`, `name`, `parentId`, `driveId`, `targetId`) |
+| `PATCH /api/drive/nodes/{id}` | Rename, move (`parentId`), star, spam, trash, restore |
+| `POST /api/drive/nodes/{id}/copy` | Copy file (creates new `version` referencing existing `chunk` hashes) |
+| `DELETE /api/drive/nodes/{id}` | Permanent delete (only allowed when trashed or spam) |
+| `POST /api/drive/uploads` | `tus` create upload (`name`, `parentId`, `size`, optional `blake3`) — instant dedup if `root_hash` exists |
+| `HEAD / PATCH /api/drive/uploads/{id}` | `tus` offset check and resumable 4–8 MiB chunk append |
+| `GET /api/drive/files/{id}/content` | Download with RFC 9110 `Range` (via `version_chunk.offset`) and `ETag` |
+| `GET /api/drive/files/{id}/signed-url` | Issue 5-min HMAC-signed URL targeting `FILES_ORIGIN_URL` |
+| `GET /api/drive/files/{id}/thumb?w=` | Cached thumbnail (`libvips`/`ffmpeg`/`poppler`) keyed by `(version, width)` |
+| `GET /api/drive/nodes/{id}/versions` | Version history list |
+| `POST /api/drive/nodes/{id}/versions/{vid}/restore` | Non-destructive version restore (snapshots current first) |
+| `GET / PUT /api/drive/nodes/{id}/shares` | List or set per-user/group ACL grants with inherited role display |
+| `PUT /api/drive/nodes/{id}/link` | Create, update role/password/expiry, or remove link share |
+| `GET / POST /api/drive/drives` | List or create team-owned Shared Drives |
+| `GET / POST /api/drive/nodes/{id}/comments` | List or add comments (requires `commenter+`) |
+| `GET /api/drive/nodes/{id}/activity` | Chronological activity feed for a node |
+| `GET /api/drive/changes?cursor=` | Change feed (upserts & tombstones; 30-day retention) |
+| `WS /api/events` | Push hint (`changes_available`, `upload_progress`, `job_status`) |
 
 ---
 
-## 5. Security, Web Drive SPA & Deployment
+## 5. Upload, FastCDC Deduplication & Range Download Lifecycle
 
-- **Files Origin:** `FILES_ORIGIN_URL` serves user content with `Content-Security-Policy: default-src 'none'; sandbox`, `X-Content-Type-Options: nosniff`, and magic-byte MIME sniffing (`infer`).
-- **Rate Limiting & Audit:** Token buckets on auth, uploads, and link password guesses; link access logs.
-- **Optional Per-Folder E2EE:** `XChaCha20-Poly1305` wrapped keys (disables server FTS5 & thumbnails inside encrypted folders).
-- **Web Drive SPA (`/drive/*`):** Home, My Drive/Folders, Shared Drives, Shared/Recent/Starred/Spam/Trash, FTS5 Search, Preview overlay; virtualized 10k-row table (60 fps, `<100ms`), drag-and-drop, keyboard navigation, bottom-right `tus` upload tray, undo snackbars.
-- **ARM64 & x64 Linux:** Multi-stage Cargo build + optional `clamd` sidecar + persistent `/data` volume + Caddy/Nginx TLS split between `drive.example.com` and `files.example.com`.
+1. Client calls `POST /api/drive/uploads` with `{ name, parentId, size, baseVersion?, blake3? }`.
+2. If `blake3` matches an existing non-quarantined `version.root_hash`, increment chunk refcounts, link a new `version` row immediately, and return `201` with `deduplicated: true` (zero bytes transferred).
+3. Otherwise stream 4–8 MiB `tus` `PATCH` slices into a temp file (offset persisted in SQLite so retries survive airplane mode and restarts).
+4. On completion: run **FastCDC** (min 256 KiB, avg 1 MiB, max 4 MiB), hash each chunk with **BLAKE3**, atomically write unseen chunks to `DATA_DIR/chunks/<h[0..2]>/<h[2..4]>/<hash>`, and insert `version` + `version_chunk` rows in one transaction while incrementing `chunk.refcount`.
+5. **Conflict rule:** if `baseVersion` is stale, preserve both versions — save the new upload as `<stem> (conflict YYYY-MM-DD)<ext>` and emit a change event.
+6. Enqueue `thumb`, `extract_text`, and `av_scan` jobs; publish `changes_available` over WebSocket.
+7. **Downloads:** map HTTP `Range: bytes=start-end` directly to the starting `version_chunk.offset` via binary search and stream only the required chunk files sequentially.
+8. **Chunk GC:** delete chunks with `refcount = 0` AND `created_at < now - 24h` so in-flight uploads are never collected.
+
+---
+
+## 6. Permissions, Inheritance & Shared Drives
+
+- **Role Ranks:** `viewer (1) < commenter (2) < editor (3) < owner (4)`.
+- **Effective Role Query:** Extract ancestor IDs from materialized `node.path`, include `node.id` (and `drive_id` root if applicable), then query `MAX(role_rank)` across `permission` rows matching the user or their groups. Owner column always evaluates to `owner`.
+- **UI Rule:** Always label inherited entries `"Inherited from <Folder>"`. Moving a node across folders with different ACLs prompts the user when access widens or narrows. Only `owner`/`editor` may manage shares or links.
+- **Link Shares:** 128-bit random tokens, Argon2id optional password, optional expiry; grants specified role on the target node and its subtree.
+
+---
+
+## 7. Security Hardening Checklist
+
+- **Separate Files Origin:** Serve all user file downloads and previews from `FILES_ORIGIN_URL` (e.g., `https://files.example.com`) with:
+  - `Content-Security-Policy: default-src 'none'; sandbox`
+  - `X-Content-Type-Options: nosniff`
+  - `Content-Disposition: attachment` for active content (`html`, `svg`, `js`, `xml`).
+- **Signed Download URLs:** HMAC-SHA256 signature over `(nodeId, versionId, exp, disposition)` with 5-minute TTL for any URL leaving the app origin.
+- **MIME Sniffing:** Inspect leading magic bytes with `infer`; reject or downgrade unrecognized/executable payloads to `application/octet-stream`.
+- **Rate Limiting & Audit Logging:** Per-IP/user token buckets on `/api/auth/*`, `/api/drive/uploads`, and `/api/public/*` (share-link password guessing). Persist link access logs (`token`, `ip_hash`, `ts`, `action`).
+- **Optional Per-Folder E2EE:** `XChaCha20-Poly1305` per-file keys wrapped by a client-held folder key; disables server-side thumbnails and FTS5 extraction inside that encrypted subtree.
+
+---
+
+## 8. Authenticated Web Drive SPA Specification
+
+Served directly from the Rust monolith at `/drive/*` (strictly distinct origin from `FILES_ORIGIN_URL`):
+
+| Route | View |
+| :--- | :--- |
+| `/drive/home` | Suggested files/folders, activity highlights, type/status filter chips |
+| `/drive/my`, `/drive/folder/:id` | Breadcrumb menu, virtualized list (48 px rows) or grid, details toggle |
+| `/drive/drives`, `/drive/drive/:id` | Team-owned Shared Drives & membership manager |
+| `/drive/shared`, `/drive/recent`, `/drive/starred`, `/drive/spam`, `/drive/trash` | Consistent flat table views with contextual banners |
+| `/drive/search?q=` | FTS5 results with type, owner, and date filters |
+| `/drive/file/:id` | Full-screen preview overlay (image, PDF, video, Markdown) with next/prev arrows |
+
+### Key Web Components & Performance Targets
+- Virtualized table (`10,000` rows scrolling at 60 fps; backend list query `< 100 ms`).
+- Drag-and-drop upload overlay & drag rows onto folders.
+- Multi-select (`Shift` / `Ctrl`), keyboard navigation (Arrows, `Enter`, `F2` rename, `Del` trash, `/` search).
+- Bottom-right `tus` upload tray with pause/resume/cancel; snackbars with Undo; Share dialog (people, roles, inheritance tags, password link); Comments & Activity side panel.
+
+---
+
+## 9. Deployment Blueprint (Linux ARM64 & x64)
+
+- Multi-stage Cargo build targeting `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu` with `docker buildx`.
+- Sidecar `clamd` container (optional profile) + single persistent `/data` volume containing `drive.db`, `chunks/`, `thumbs/`, and `tmp/`.
+- Reverse proxy (Caddy/Nginx) terminating TLS for both `drive.example.com` (app/API/WS) and `files.example.com` (sandboxed file content origin).
+
+---
+
+## 10. Verification & Test Plan
+
+- **Property & Unit Tests:** FastCDC chunk boundaries, random-tree ACL inheritance resolution, move-cycle rejection, tombstone/cursor replay, `Idempotency-Key` dedup.
+- **Integration Tests:** `tus` interruption at random byte offsets, concurrent uploads of identical content (single chunk set stored), chunk GC racing an active upload, ClamAV quarantine flow, signed URL expiry.
+- **End-to-End & Load:** Playwright suite on Web Drive (drag-and-drop, share dialog, keyboard actions), Compose UI tests on Android, 100,000-node SQLite benchmark verifying `< 100 ms` listing & FTS5 search.
+
+---
+
+## 11. Mapping from Current PocketDrive Node.js Server
+
+| Current Node.js Endpoint | Rust Blueprint Equivalent |
+| :--- | :--- |
+| `GET /api/files` | `GET /api/drive/nodes` (cursor + FTS5) |
+| `POST /api/files/upload-init/chunk/complete` | `POST / PATCH /api/drive/uploads` (`tus` + FastCDC) |
+| `GET /api/files/:id/download?quality=&maxDim=` | `GET /api/drive/files/:id/thumb?w=` & `/content` |
+| `POST /api/shares` (password-protected) | `PUT /api/drive/nodes/:id/link` (Argon2id + roles) |
+| `GET /api/files/:id/versions` + `/restore` | `GET / POST /api/drive/nodes/:id/versions` |
+| `DELETE /api/trash/expired` & `/api/spam` | SQLite `job_queue` purge task (30 days) |
+| `/s/:token` HTML portal | Authenticated `/drive/*` SPA + public link route |

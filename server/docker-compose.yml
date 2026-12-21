@@ -12,8 +12,10 @@ services:
       - PORT=8443
       - DATA_DIR=/data
       - DEFAULT_QUOTA_BYTES=${DEFAULT_QUOTA_BYTES:-10737418240}
-      # Recommended for multi-node or restart-persistent JWT sessions:
-      # - SESSION_SECRET=${SESSION_SECRET}
+      # Recommended for restart-persistent JWT sessions (legacy SESSION_SECRET is still accepted):
+      # - JWT_SECRET=${JWT_SECRET}
+      # - TOKEN_TTL_DAYS=${TOKEN_TTL_DAYS:-30}
+      # - ALLOW_REGISTRATION=${ALLOW_REGISTRATION:-true}
       # Optional: Require an admin setup passcode when creating the first admin:
       # - ADMIN_PASSCODE=${ADMIN_PASSCODE}
       # Optional: Public reverse-proxy URL (e.g. https://drive.example.com)

@@ -2245,14 +2245,21 @@ class DriveRepository(private val context: Context) {
         }.getOrDefault("")
     }
 
+    private fun listAssetFiles(dir: String): List<String> {
+        val entries = context.assets.list(dir)?.toList().orEmpty()
+        if (entries.isEmpty()) return listOf(dir)
+        return entries.flatMap { listAssetFiles("$dir/$it") }
+    }
+
     private fun writeServerZip(out: OutputStream) {
-        val assetFiles = context.assets.list("server")?.toList().orEmpty()
+        val assetFiles = listAssetFiles("server")
         if (assetFiles.isEmpty()) error("Bundled server assets missing")
         ZipOutputStream(out).use { zip ->
-            for (name in assetFiles) {
-                val entryName = if (name == "env.example") ".env.example" else name
+            for (fullName in assetFiles) {
+                val relative = fullName.removePrefix("server/")
+                val entryName = if (relative == "env.example") ".env.example" else relative
                 zip.putNextEntry(ZipEntry("pocketdrive-server/$entryName"))
-                context.assets.open("server/$name").use { input ->
+                context.assets.open(fullName).use { input ->
                     input.copyTo(zip)
                 }
                 zip.closeEntry()

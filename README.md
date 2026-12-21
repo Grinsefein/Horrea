@@ -1,5 +1,7 @@
 # PocketDrive
 
+> **Repository independence:** Horrea is its own git repository. It is not part of a monorepo and must not be merged with Fasti or Instrumenta. Shared backend auth/contract files are vendored byte-identically under `server/src/shared/` (see `AGENTS.md` and `server/README.md`).
+
 A full-stack, self-hosted cloud drive modeled closely after the native **Google Drive Android** experience — combining a **Kotlin + Jetpack Compose (Material 3 Expressive)** mobile client with a high-performance **Node.js 24 LTS + SQLite WAL + Docker** server running natively on **Linux ARM64 (`aarch64`)** and **Linux x64 (`x86_64`)**.
 
 ---
@@ -26,7 +28,7 @@ A full-stack, self-hosted cloud drive modeled closely after the native **Google 
 
 ## Backend Language & Performance Architecture
 
-- **Language & Runtime**: **Node.js 24 LTS (ESM JavaScript running on C++ V8 & libuv)** — chosen for high-throughput asynchronous I/O, zero-compile multi-arch portability, and tiny container/memory footprint (~35–60 MB RAM idle on Raspberry Pi).
+- **Language & Runtime**: **Node.js 24 LTS + TypeScript** (ESM TypeScript run directly via Node native type stripping on C++ V8 & libuv) — chosen for high-throughput asynchronous I/O, zero-compile multi-arch portability, and tiny container/memory footprint (~35–60 MB RAM idle on Raspberry Pi).
 - **Zero-Compile Embedded Database**: Uses Node's built-in **C SQLite (`node:sqlite`)** directly in-process with:
   - `PRAGMA journal_mode = WAL` + `PRAGMA synchronous = NORMAL` for non-blocking concurrent reads alongside writes
   - `PRAGMA cache_size = -16000` (16 MB page cache), `temp_store = MEMORY`, and `busy_timeout = 5000`
