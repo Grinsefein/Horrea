@@ -19,8 +19,9 @@ data class AuthStatusResponse(
 
 @JsonClass(generateAdapter = true)
 data class AuthRequest(
-    val username: String,
     val password: String,
+    val username: String? = null,
+    val email: String? = null,
     val displayName: String? = null,
     val adminPasscode: String? = null
 )
@@ -28,10 +29,21 @@ data class AuthRequest(
 @JsonClass(generateAdapter = true)
 data class UserDto(
     val id: String,
-    val username: String,
-    val displayName: String,
+    val username: String? = null,
+    val displayName: String? = null,
+    val name: String? = null,
+    val email: String? = null,
     val role: String = "user"
-)
+) {
+    val resolvedUsername: String
+        get() = username?.takeIf { it.isNotBlank() }
+            ?: email?.takeIf { it.isNotBlank() }
+            ?: id
+    val resolvedDisplayName: String
+        get() = displayName?.takeIf { it.isNotBlank() }
+            ?: name?.takeIf { it.isNotBlank() }
+            ?: resolvedUsername
+}
 
 @JsonClass(generateAdapter = true)
 data class AuthResponse(

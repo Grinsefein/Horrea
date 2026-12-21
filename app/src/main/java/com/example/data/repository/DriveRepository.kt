@@ -1569,10 +1569,13 @@ class DriveRepository(private val context: Context) {
             val health = api.health()
             if (!health.ok) error("Server health check failed")
 
+            val identifier = username.trim()
+            val isEmail = identifier.contains("@")
             val request = AuthRequest(
-                username = username.trim(),
                 password = password,
-                displayName = username.trim(),
+                username = identifier.takeIf { !isEmail },
+                email = identifier.takeIf { isEmail },
+                displayName = identifier.substringBefore("@").ifBlank { identifier },
                 adminPasscode = adminPasscode?.takeIf { it.isNotBlank() }
             )
             val auth = if (isRegister) api.register(request) else api.login(request)
@@ -1581,7 +1584,7 @@ class DriveRepository(private val context: Context) {
                 previousConfig.savedAccounts.isEmpty()
             val isSameAccount = previousConfig.activeMode == StorageMode.SELF_HOSTED &&
                 previousConfig.serverUrl == normalizedUrl &&
-                previousConfig.username.equals(auth.user.username, ignoreCase = true)
+                previousConfig.username.equals(auth.user.resolvedUsername, ignoreCase = true)
 
             if (!shouldPreserveLocal && !isSameAccount) {
                 clearWorkspaceForAccountSwitch()
@@ -1589,8 +1592,8 @@ class DriveRepository(private val context: Context) {
 
             prefs.saveServerSession(
                 serverUrl = normalizedUrl,
-                username = auth.user.username,
-                displayName = auth.user.displayName,
+                username = auth.user.resolvedUsername,
+                displayName = auth.user.resolvedDisplayName,
                 authToken = auth.token,
                 role = auth.user.role
             )
@@ -1619,7 +1622,7 @@ class DriveRepository(private val context: Context) {
                 previousConfig.savedAccounts.isEmpty()
             val isSameAccount = previousConfig.activeMode == StorageMode.SELF_HOSTED &&
                 previousConfig.serverUrl == normalizedUrl &&
-                previousConfig.username.equals(auth.user.username, ignoreCase = true)
+                previousConfig.username.equals(auth.user.resolvedUsername, ignoreCase = true)
 
             if (!shouldPreserveLocal && !isSameAccount) {
                 clearWorkspaceForAccountSwitch()
@@ -1627,8 +1630,8 @@ class DriveRepository(private val context: Context) {
 
             prefs.saveServerSession(
                 serverUrl = normalizedUrl,
-                username = auth.user.username,
-                displayName = auth.user.displayName,
+                username = auth.user.resolvedUsername,
+                displayName = auth.user.resolvedDisplayName,
                 authToken = auth.token,
                 role = auth.user.role
             )
@@ -1675,8 +1678,8 @@ class DriveRepository(private val context: Context) {
             if (config.activeMode == StorageMode.SELF_HOSTED && config.authToken.isNotBlank()) {
                 val api = DriveApiClientFactory.create(config.serverUrl, config.authToken, context)
                 val updated = api.updateProfile(UpdateProfileRequest(displayName = cleaned))
-                prefs.updateActiveDisplayName(updated.displayName)
-                updated.displayName
+                prefs.updateActiveDisplayName(updated.resolvedDisplayName)
+                updated.resolvedDisplayName
             } else {
                 prefs.updateActiveDisplayName(cleaned)
                 cleaned

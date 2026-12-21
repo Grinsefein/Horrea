@@ -312,7 +312,7 @@ fun ServerHubScreen(
                 OutlinedTextField(
                     value = username,
                     onValueChange = { username = it },
-                    label = { Text("Username") },
+                    label = { Text("Username or email") },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -342,7 +342,7 @@ fun ServerHubScreen(
                     onClick = {
                         onConnectManual(serverUrl, username, password, isRegisterMode, adminPasscode)
                     },
-                    enabled = !uiState.isConnecting && serverUrl.isNotBlank() && username.isNotBlank() && password.length >= 6,
+                    enabled = !uiState.isConnecting && serverUrl.isNotBlank() && username.isNotBlank() && password.length >= (if (isRegisterMode) 8 else 1),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("server_connect_button")

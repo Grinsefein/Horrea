@@ -30,16 +30,16 @@ import java.util.concurrent.TimeUnit
 
 interface DriveApiService {
 
-    @GET("api/health")
+    @GET("api/v1/health")
     suspend fun health(): HealthResponse
 
-    @GET("api/auth/status")
+    @GET("api/v1/auth/status")
     suspend fun authStatus(): AuthStatusResponse
 
-    @POST("api/auth/register")
+    @POST("api/v1/auth/register")
     suspend fun register(@Body body: AuthRequest): AuthResponse
 
-    @POST("api/auth/login")
+    @POST("api/v1/auth/login")
     suspend fun login(@Body body: AuthRequest): AuthResponse
 
     @POST("api/auth/pair-exchange")
