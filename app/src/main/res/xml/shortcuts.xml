@@ -9,7 +9,7 @@
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="com.aistudio.pocketdrive.kxmpzq"
-            android:targetClass="com.example.MainActivity">
+            android:targetClass="com.lateinlabs.pocketdrive.MainActivity">
             <extra android:name="shortcut_action" android:value="new_note" />
         </intent>
     </shortcut>
@@ -23,7 +23,7 @@
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="com.aistudio.pocketdrive.kxmpzq"
-            android:targetClass="com.example.MainActivity">
+            android:targetClass="com.lateinlabs.pocketdrive.MainActivity">
             <extra android:name="shortcut_action" android:value="upload" />
         </intent>
     </shortcut>
@@ -37,7 +37,7 @@
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="com.aistudio.pocketdrive.kxmpzq"
-            android:targetClass="com.example.MainActivity">
+            android:targetClass="com.lateinlabs.pocketdrive.MainActivity">
             <extra android:name="shortcut_action" android:value="search" />
         </intent>
     </shortcut>
@@ -51,7 +51,7 @@
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="com.aistudio.pocketdrive.kxmpzq"
-            android:targetClass="com.example.MainActivity">
+            android:targetClass="com.lateinlabs.pocketdrive.MainActivity">
             <extra android:name="shortcut_action" android:value="offline" />
         </intent>
     </shortcut>
