@@ -12,7 +12,6 @@ COPY package.json ./
 RUN npm install --omit=dev --no-audit --no-fund
 
 COPY server.js ./
-COPY src ./src
 
 RUN mkdir -p /data/storage /data/db /data/tmp && chown -R node:node /data /app
 USER node
