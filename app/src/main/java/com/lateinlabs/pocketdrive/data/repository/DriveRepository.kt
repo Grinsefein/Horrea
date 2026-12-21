@@ -13,12 +13,15 @@ import android.webkit.MimeTypeMap
 import com.lateinlabs.pocketdrive.data.local.ActivityEventEntity
 import com.lateinlabs.pocketdrive.data.local.AppDatabase
 import com.lateinlabs.pocketdrive.data.local.AppLanguage
+import com.lateinlabs.pocketdrive.data.local.CachedFileEntity
 import com.lateinlabs.pocketdrive.data.local.CommentEntity
 import com.lateinlabs.pocketdrive.data.local.DownloadQuality
 import com.lateinlabs.pocketdrive.data.local.DriveNodeKind
 import com.lateinlabs.pocketdrive.data.local.DriveRole
 import com.lateinlabs.pocketdrive.data.local.FileItemEntity
 import com.lateinlabs.pocketdrive.data.local.FileVersionEntity
+import com.lateinlabs.pocketdrive.data.local.OfflineCacheStatus
+import com.lateinlabs.pocketdrive.data.local.OfflineCacheSummary
 import com.lateinlabs.pocketdrive.data.local.PermissionEntity
 import com.lateinlabs.pocketdrive.data.local.ResolvedPermission
 import com.lateinlabs.pocketdrive.data.local.SavedAccount
@@ -49,10 +52,12 @@ import com.lateinlabs.pocketdrive.data.remote.QrPairPayload
 import com.lateinlabs.pocketdrive.data.remote.UpdateProfileRequest
 import com.lateinlabs.pocketdrive.data.sync.AutoBackupWorker
 import com.lateinlabs.pocketdrive.data.sync.DriveSyncScheduler
+import com.lateinlabs.pocketdrive.data.sync.OfflineCacheWorker
 import com.lateinlabs.pocketdrive.ui.theme.ThemeColorPreset
 import com.lateinlabs.pocketdrive.ui.theme.ThemeMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
@@ -168,6 +173,7 @@ class DriveRepository(private val context: Context) {
 
     private val db = AppDatabase.getInstance(context)
     private val dao = db.driveDao()
+    private val cacheDao = db.offlineCacheDao()
     val prefs = ServerPreferences(context)
 
     private val vaultDir: File by lazy {
@@ -180,6 +186,10 @@ class DriveRepository(private val context: Context) {
     val starredFlow: Flow<List<FileItemEntity>> = dao.observeStarred()
     val sharedFlow: Flow<List<FileItemEntity>> = dao.observeShared()
     val offlineFlow: Flow<List<FileItemEntity>> = dao.observeOffline()
+    val offlineCacheEntriesFlow: Flow<List<CachedFileEntity>> = cacheDao.observeAll()
+    val offlineCacheSummaryFlow: Flow<OfflineCacheSummary> = cacheDao.observeAll().map {
+        OfflineCacheSummary.fromEntries(it)
+    }
     val spamFlow: Flow<List<FileItemEntity>> = dao.observeSpam()
     val trashedFlow: Flow<List<FileItemEntity>> = dao.observeTrashed()
     val allFoldersFlow: Flow<List<FileItemEntity>> = dao.observeAllFolders()
@@ -188,6 +198,21 @@ class DriveRepository(private val context: Context) {
     val pendingSyncCountFlow: Flow<Int> = dao.observePendingSyncCount()
     val sharedDrivesFlow: Flow<List<SharedDriveEntity>> = dao.observeSharedDrives()
     val recentActivityFlow: Flow<List<ActivityEventEntity>> = dao.observeRecentActivity()
+
+    suspend fun getOfflineCacheEntry(fileId: String): CachedFileEntity? = cacheDao.getByFileId(fileId)
+
+    suspend fun scheduleOrRefreshOfflineCache(periodic: Boolean = false) {
+        val config = prefs.getConfig()
+        val wifiOnly = config.syncNetworkPolicy == SyncNetworkPolicy.WIFI_ONLY
+        if (config.activeMode == StorageMode.SELF_HOSTED) {
+            if (periodic) {
+                DriveSyncScheduler.schedulePeriodicOfflineCache(context, enabled = true, wifiOnly = wifiOnly)
+            }
+            DriveSyncScheduler.enqueueOfflineCacheRefresh(context, wifiOnly = wifiOnly)
+        } else {
+            DriveSyncScheduler.schedulePeriodicOfflineCache(context, enabled = false, wifiOnly = wifiOnly)
+        }
+    }
 
     suspend fun getItem(id: String): FileItemEntity? = dao.getById(id)
 
@@ -247,40 +272,66 @@ class DriveRepository(private val context: Context) {
 
     suspend fun runAutoBackupNow(): Result<Int> = AutoBackupWorker.runFolderBackup(context)
 
-    suspend fun setAutoPurgeEnabled(enabled: Boolean) = prefs.setAutoPurgeEnabled(enabled)
+    suspend fun setAutoPurgeEnabled(enabled: Boolean) {
+        prefs.setAutoPurgeEnabled(enabled)
+        DriveSyncScheduler.schedulePeriodicTrashPurge(context, enabled)
+        if (enabled) {
+            DriveSyncScheduler.enqueueTrashPurgeNow(context)
+        }
+    }
 
-    suspend fun autoPurgeExpiredTrashAndSpam(maxAgeDays: Int = 30): Int = withContext(Dispatchers.IO) {
+    suspend fun setTrashRetentionDays(days: Int) {
+        val safeDays = days.coerceIn(1, 365)
+        prefs.setTrashRetentionDays(safeDays)
+        val config = prefs.getConfig()
+        if (config.autoPurgeEnabled) {
+            DriveSyncScheduler.schedulePeriodicTrashPurge(context, true)
+            DriveSyncScheduler.enqueueTrashPurgeNow(context)
+        }
+    }
+
+    suspend fun autoPurgeExpiredTrashAndSpam(maxAgeDays: Int? = null): Int = withContext(Dispatchers.IO) {
         val config = prefs.getConfig()
         if (!config.autoPurgeEnabled || config.readOnlyMode) return@withContext 0
-        val cutoff = System.currentTimeMillis() - maxAgeDays.toLong() * 24L * 60L * 60L * 1000L
+        val effectiveDays = (maxAgeDays ?: config.trashRetentionDays).coerceIn(1, 365)
+        val cutoff = System.currentTimeMillis() - effectiveDays.toLong() * 24L * 60L * 60L * 1000L
         val expired = dao.getExpiredTrashAndSpam(cutoff)
-        if (expired.isEmpty()) return@withContext 0
-        db.withTransaction {
-            expired.forEach { item ->
-                if (item.isFolder) deleteLocalTree(item.id) else {
-                    item.localCachePath?.let { runCatching { File(it).delete() } }
-                    dao.deleteVersionsForFile(item.id)
-                    dao.deleteSyncOpsForFile(item.id)
-                    dao.deleteById(item.id)
+        var localPurged = 0
+        if (expired.isNotEmpty()) {
+            db.withTransaction {
+                expired.forEach { item ->
+                    if (dao.getById(item.id) != null) {
+                        deleteLocalTree(item.id)
+                        localPurged++
+                    }
                 }
             }
         }
+        // Always ask the connected server to purge expired items even if local DB had none
         if (config.activeMode == StorageMode.SELF_HOSTED && config.authToken.isNotBlank()) {
             runCatching {
-                DriveApiClientFactory.create(config.serverUrl, config.authToken, context).purgeExpiredTrash(maxAgeDays)
+                DriveApiClientFactory.create(config.serverUrl, config.authToken, context).purgeExpiredTrash(effectiveDays)
             }
         }
-        expired.size
+        localPurged
     }
 
     suspend fun setSyncNetworkPolicy(policy: SyncNetworkPolicy) {
         prefs.setSyncNetworkPolicy(policy)
         val config = prefs.getConfig()
+        val wifiOnly = policy == SyncNetworkPolicy.WIFI_ONLY
+        if (config.activeMode == StorageMode.SELF_HOSTED) {
+            DriveSyncScheduler.schedulePeriodicOfflineCache(
+                context = context,
+                enabled = true,
+                wifiOnly = wifiOnly
+            )
+        }
         if (config.autoBackupEnabled) {
             DriveSyncScheduler.scheduleAutomaticBackup(
                 context = context,
                 enabled = true,
-                wifiOnly = policy == SyncNetworkPolicy.WIFI_ONLY
+                wifiOnly = wifiOnly
             )
             if (config.backupFolderUri.isNotBlank()) {
                 AutoBackupWorker.schedulePeriodic(context, policy)
@@ -308,7 +359,8 @@ class DriveRepository(private val context: Context) {
     suspend fun importFromUri(
         uri: Uri,
         parentId: String?,
-        overrideName: String? = null
+        overrideName: String? = null,
+        onProgress: ((bytesRead: Long, totalBytes: Long, displayName: String) -> Unit)? = null
     ): Result<FileItemEntity> = withContext(Dispatchers.IO) {
         runCatching {
             val config = prefs.getConfig()
@@ -347,9 +399,24 @@ class DriveRepository(private val context: Context) {
             val id = UUID.randomUUID().toString()
             val destFile = File(vaultDir, id)
             try {
+                onProgress?.invoke(0L, reportedSize.coerceAtLeast(0L), finalDisplayName)
                 resolver.openInputStream(uri)?.use { input ->
                     FileOutputStream(destFile).use { output ->
-                        input.copyTo(output)
+                        val buffer = ByteArray(16 * 1024)
+                        var copied = 0L
+                        var lastEmit = 0L
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            output.write(buffer, 0, read)
+                            copied += read
+                            if (onProgress != null && (copied - lastEmit >= 32 * 1024L || (reportedSize > 0L && copied >= reportedSize))) {
+                                onProgress(copied, reportedSize.coerceAtLeast(copied), finalDisplayName)
+                                lastEmit = copied
+                            }
+                        }
+                        output.flush()
+                        onProgress?.invoke(copied, reportedSize.coerceAtLeast(copied), finalDisplayName)
                     }
                 } ?: error("Couldn't read selected file")
             } catch (t: Throwable) {
@@ -854,41 +921,61 @@ class DriveRepository(private val context: Context) {
                 }
 
                 val affectedIds = mutableListOf<String>()
+                val affectedNames = mutableMapOf<String, String>()
+                val orderedIds = if (action == "restore") {
+                    val idSet = distinctIds.toSet()
+                    val selectedMap = distinctIds.mapNotNull { id -> dao.getById(id)?.let { id to it } }.toMap()
+                    distinctIds.sortedBy { id ->
+                        val item = selectedMap[id]
+                        if (item?.parentId != null && item.parentId in idSet) 1 else 0
+                    }
+                } else {
+                    distinctIds
+                }
+
                 db.withTransaction {
-                    for (id in distinctIds) {
+                    for (id in orderedIds) {
                         val item = dao.getById(id) ?: continue
                         when (action) {
                             "star" -> {
                                 dao.upsert(item.copy(isStarred = true, updatedAt = now))
                                 affectedIds += id
+                                affectedNames[id] = item.name
                             }
                             "unstar" -> {
                                 dao.upsert(item.copy(isStarred = false, updatedAt = now))
                                 affectedIds += id
+                                affectedNames[id] = item.name
                             }
                             "trash" -> {
                                 setLocalTreeTrashed(id, trashed = true, now = now)
                                 affectedIds += id
+                                affectedNames[id] = item.name
                             }
                             "restore" -> {
                                 setLocalTreeTrashed(id, trashed = false, now = now)
                                 affectedIds += id
+                                affectedNames[id] = item.name
                             }
                             "spam" -> {
                                 setLocalTreeSpam(id, spam = true, now = now)
                                 affectedIds += id
+                                affectedNames[id] = item.name
                             }
                             "unspam" -> {
                                 setLocalTreeSpam(id, spam = false, now = now)
                                 affectedIds += id
+                                affectedNames[id] = item.name
                             }
                             "move" -> {
                                 if (!(item.isFolder && targetParentId != null && (targetParentId == item.id || isDescendantFolder(targetParentId, item.id)))) {
                                     dao.upsert(item.copy(parentId = targetParentId, updatedAt = now))
                                     affectedIds += id
+                                    affectedNames[id] = item.name
                                 }
                             }
                             "delete" -> {
+                                affectedNames[id] = item.name
                                 deleteLocalTree(id)
                                 affectedIds += id
                             }
@@ -927,7 +1014,7 @@ class DriveRepository(private val context: Context) {
                                 dao.insertSyncOp(
                                     SyncOpEntity(
                                         fileId = id,
-                                        fileName = dao.getById(id)?.name ?: id,
+                                        fileName = affectedNames[id] ?: dao.getById(id)?.name ?: id,
                                         operationType = opType.name,
                                         payloadJson = payload
                                     )
@@ -978,7 +1065,7 @@ class DriveRepository(private val context: Context) {
         } else {
             val parentStillTrashed = root.parentId?.let { pid ->
                 val p = dao.getById(pid)
-                p == null || p.isTrashed
+                p == null || p.isTrashed || p.isSpam
             } ?: false
             dao.upsert(
                 root.copy(
@@ -1115,11 +1202,56 @@ class DriveRepository(private val context: Context) {
         true
     }
 
-    suspend fun restoreFromTrash(fileId: String): Boolean = withContext(Dispatchers.IO) {
+    data class TrashRestoreResult(
+        val restored: Boolean,
+        val restoredToRootFallback: Boolean = false,
+        val itemName: String = ""
+    )
+
+    data class BatchRestoreResult(
+        val restoredCount: Int,
+        val restoredToRootCount: Int
+    )
+
+    suspend fun batchRestoreFromTrashDetailed(ids: List<String>): Result<BatchRestoreResult> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val distinctIds = ids.distinct()
+                if (distinctIds.isEmpty()) return@runCatching BatchRestoreResult(0, 0)
+                val idSet = distinctIds.toSet()
+                val itemsById = distinctIds.mapNotNull { id -> dao.getById(id)?.let { id to it } }.toMap()
+                val roots = distinctIds.filter { id ->
+                    val parentId = itemsById[id]?.parentId
+                    parentId == null || parentId !in idSet
+                }
+                val fallbackCount = roots.count { id ->
+                    val parentId = itemsById[id]?.parentId
+                    parentId != null && run {
+                        val p = dao.getById(parentId)
+                        p == null || p.isTrashed || p.isSpam
+                    }
+                }
+                batchAction(distinctIds, "restore").getOrThrow()
+                BatchRestoreResult(
+                    restoredCount = itemsById.size,
+                    restoredToRootCount = fallbackCount
+                )
+            }
+        }
+
+    suspend fun restoreFromTrash(fileId: String): Boolean =
+        restoreFromTrashDetailed(fileId).restored
+
+    suspend fun restoreFromTrashDetailed(fileId: String): TrashRestoreResult = withContext(Dispatchers.IO) {
         val config = prefs.getConfig()
         assertWritable(config)
-        val item = dao.getById(fileId) ?: return@withContext false
+        val item = dao.getById(fileId) ?: return@withContext TrashRestoreResult(restored = false)
         val isRemote = config.activeMode == StorageMode.SELF_HOSTED && config.authToken.isNotBlank()
+        val originalParentId = item.parentId
+        val parentUnavailable = originalParentId != null && run {
+            val parent = dao.getById(originalParentId)
+            parent == null || parent.isTrashed || parent.isSpam
+        }
 
         db.withTransaction {
             setLocalTreeTrashed(fileId, trashed = false, now = System.currentTimeMillis())
@@ -1136,7 +1268,42 @@ class DriveRepository(private val context: Context) {
         if (isRemote) {
             enqueueRemoteSync(config)
         }
-        true
+        TrashRestoreResult(
+            restored = true,
+            restoredToRootFallback = parentUnavailable,
+            itemName = item.name
+        )
+    }
+
+    suspend fun restoreAllFromTrash(): Int = withContext(Dispatchers.IO) {
+        val config = prefs.getConfig()
+        assertWritable(config)
+        val trashed = dao.getAllFilesSnapshot().filter { it.isTrashed }
+        if (trashed.isEmpty()) return@withContext 0
+        val trashedIds = trashed.map { it.id }.toSet()
+        // Restore top-level trashed roots first so nested children keep their parent folder relationship
+        val roots = trashed.filter { it.parentId == null || it.parentId !in trashedIds }
+        val isRemote = config.activeMode == StorageMode.SELF_HOSTED && config.authToken.isNotBlank()
+        val now = System.currentTimeMillis()
+
+        db.withTransaction {
+            roots.forEach { item ->
+                setLocalTreeTrashed(item.id, trashed = false, now = now)
+                if (isRemote) {
+                    dao.insertSyncOp(
+                        SyncOpEntity(
+                            fileId = item.id,
+                            fileName = item.name,
+                            operationType = SyncOpType.RESTORE.name
+                        )
+                    )
+                }
+            }
+        }
+        if (isRemote) {
+            enqueueRemoteSync(config)
+        }
+        trashed.size
     }
 
     suspend fun deleteForever(fileId: String) = withContext(Dispatchers.IO) {
@@ -1171,6 +1338,11 @@ class DriveRepository(private val context: Context) {
             item.localCachePath?.let { path ->
                 runCatching { File(path).delete() }
             }
+            dao.getFileVersions(id).forEach { ver ->
+                ver.localSnapshotPath?.let { p -> runCatching { File(p).delete() } }
+            }
+            dao.deleteVersionsForFile(id)
+            cacheDao.deleteByFileId(id)
         }
         dao.deleteSyncOpsForFile(id)
         dao.deleteById(id)
@@ -1257,21 +1429,95 @@ class DriveRepository(private val context: Context) {
         runCatching {
             val item = dao.getById(fileId) ?: error("Item not found")
             if (item.isFolder) error("Folders can't be pinned offline directly")
+            val config = prefs.getConfig()
             val nextPinned = !item.isOfflinePinned
             var cachedPath = item.localCachePath
+            val now = System.currentTimeMillis()
 
-            if (nextPinned && (cachedPath == null || !File(cachedPath).exists())) {
-                val downloaded = downloadToVaultCache(item)
-                cachedPath = downloaded.absolutePath
-            } else if (!nextPinned && prefs.getConfig().activeMode == StorageMode.SELF_HOSTED) {
+            if (nextPinned) {
+                val existingEntry = cacheDao.getByFileId(fileId)
+                val existingFile = cachedPath?.takeIf { it.isNotBlank() }?.let { File(it) }
+                    ?: existingEntry?.localPath?.takeIf { it.isNotBlank() }?.let { File(it) }
+
+                if (existingFile != null && existingFile.exists()) {
+                    cachedPath = existingFile.absolutePath
+                    cacheDao.upsert(
+                        CachedFileEntity(
+                            fileId = item.id,
+                            localPath = existingFile.absolutePath,
+                            mimeType = item.mimeType,
+                            sizeBytes = existingFile.length(),
+                            sha256 = existingEntry?.sha256 ?: OfflineCacheWorker.sha256OfFile(existingFile),
+                            cachedVersion = existingEntry?.cachedVersion ?: item.remoteVersion,
+                            isPinned = true,
+                            status = if (config.activeMode == StorageMode.SELF_HOSTED &&
+                                existingEntry != null &&
+                                existingEntry.cachedVersion < item.remoteVersion
+                            ) OfflineCacheStatus.STALE.name else OfflineCacheStatus.CACHED.name,
+                            downloadedAt = existingEntry?.downloadedAt?.takeIf { it > 0L } ?: now,
+                            lastAccessedAt = now
+                        )
+                    )
+                } else {
+                    val downloadResult = runCatching { downloadToVaultCache(item) }
+                    if (downloadResult.isSuccess) {
+                        val downloaded = downloadResult.getOrThrow()
+                        cachedPath = downloaded.absolutePath
+                        cacheDao.upsert(
+                            CachedFileEntity(
+                                fileId = item.id,
+                                localPath = downloaded.absolutePath,
+                                mimeType = item.mimeType,
+                                sizeBytes = downloaded.length(),
+                                sha256 = OfflineCacheWorker.sha256OfFile(downloaded),
+                                cachedVersion = item.remoteVersion,
+                                isPinned = true,
+                                status = OfflineCacheStatus.CACHED.name,
+                                downloadedAt = now,
+                                lastAccessedAt = now
+                            )
+                        )
+                    } else if (config.activeMode == StorageMode.SELF_HOSTED) {
+                        // Offline right now: persist the pin and queue a WorkManager download for when network returns
+                        cacheDao.upsert(
+                            CachedFileEntity(
+                                fileId = item.id,
+                                localPath = "",
+                                mimeType = item.mimeType,
+                                sizeBytes = item.sizeBytes,
+                                cachedVersion = item.remoteVersion,
+                                isPinned = true,
+                                status = OfflineCacheStatus.QUEUED.name,
+                                lastError = downloadResult.exceptionOrNull()?.message,
+                                lastAccessedAt = now
+                            )
+                        )
+                        DriveSyncScheduler.enqueueOfflineCacheRefresh(
+                            context = context,
+                            wifiOnly = config.syncNetworkPolicy == SyncNetworkPolicy.WIFI_ONLY
+                        )
+                    } else {
+                        throw downloadResult.exceptionOrNull() ?: error("Local file is missing from vault cache")
+                    }
+                }
+            } else if (config.activeMode == StorageMode.SELF_HOSTED) {
                 cachedPath?.let { runCatching { File(it).delete() } }
+                cacheDao.getByFileId(fileId)?.localPath?.takeIf { it.isNotBlank() }?.let {
+                    runCatching { File(it).delete() }
+                }
+                cacheDao.deleteByFileId(fileId)
                 cachedPath = null
+            } else {
+                cacheDao.getByFileId(fileId)?.let { entry ->
+                    cacheDao.upsert(entry.copy(isPinned = false, lastAccessedAt = now))
+                }
             }
 
             dao.upsert(
                 item.copy(
                     isOfflinePinned = nextPinned,
-                    localCachePath = cachedPath
+                    localCachePath = cachedPath,
+                    lastAccessedAt = now
                 )
             )
             nextPinned
@@ -1281,19 +1527,66 @@ class DriveRepository(private val context: Context) {
     suspend fun ensureCachedFile(item: FileItemEntity, forceOriginal: Boolean = false): Result<File> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val existing = item.localCachePath?.let { File(it) }
+                val now = System.currentTimeMillis()
+                val cacheEntry = cacheDao.getByFileId(item.id)
+                val candidatePath = item.localCachePath?.takeIf { it.isNotBlank() }
+                    ?: cacheEntry?.localPath?.takeIf { it.isNotBlank() }
+                val existing = candidatePath?.let { File(it) }
+                val config = prefs.getConfig()
+
                 if (existing != null && existing.exists()) {
-                    dao.touchLastAccessed(item.id, System.currentTimeMillis())
+                    dao.touchLastAccessed(item.id, now)
+                    if (cacheEntry != null) {
+                        cacheDao.touchLastAccessed(item.id, now)
+                        if (config.activeMode == StorageMode.SELF_HOSTED &&
+                            cacheEntry.status == OfflineCacheStatus.STALE.name &&
+                            NetworkQualityManager.currentNetworkStatus(context).isConnected
+                        ) {
+                            DriveSyncScheduler.enqueueOfflineCacheRefresh(
+                                context = context,
+                                wifiOnly = config.syncNetworkPolicy == SyncNetworkPolicy.WIFI_ONLY
+                            )
+                        }
+                    } else {
+                        cacheDao.upsert(
+                            CachedFileEntity(
+                                fileId = item.id,
+                                localPath = existing.absolutePath,
+                                mimeType = item.mimeType,
+                                sizeBytes = existing.length(),
+                                sha256 = OfflineCacheWorker.sha256OfFile(existing),
+                                cachedVersion = item.remoteVersion,
+                                isPinned = item.isOfflinePinned,
+                                status = OfflineCacheStatus.CACHED.name,
+                                downloadedAt = item.updatedAt,
+                                lastAccessedAt = now
+                            )
+                        )
+                    }
                     return@runCatching existing
                 }
-                val config = prefs.getConfig()
+
                 val quality = if (forceOriginal) DownloadQuality.ORIGINAL else effectiveDownloadQuality(config)
                 val downloaded = downloadToVaultCache(item, forceOriginal = forceOriginal)
                 if (forceOriginal || quality == DownloadQuality.ORIGINAL) {
+                    cacheDao.upsert(
+                        CachedFileEntity(
+                            fileId = item.id,
+                            localPath = downloaded.absolutePath,
+                            mimeType = item.mimeType,
+                            sizeBytes = downloaded.length(),
+                            sha256 = OfflineCacheWorker.sha256OfFile(downloaded),
+                            cachedVersion = item.remoteVersion,
+                            isPinned = item.isOfflinePinned,
+                            status = OfflineCacheStatus.CACHED.name,
+                            downloadedAt = now,
+                            lastAccessedAt = now
+                        )
+                    )
                     dao.upsert(
                         item.copy(
                             localCachePath = downloaded.absolutePath,
-                            lastAccessedAt = System.currentTimeMillis()
+                            lastAccessedAt = now
                         )
                     )
                     enforceLruCacheLimit()
@@ -1328,10 +1621,24 @@ class DriveRepository(private val context: Context) {
         } else {
             File(targetDir, "${item.id}_${quality.apiValue}")
         }
-        body.byteStream().use { input ->
-            FileOutputStream(destFile).use { output ->
-                input.copyTo(output)
+        val tempFile = File(targetDir, "${destFile.name}.tmp")
+        try {
+            body.byteStream().use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    input.copyTo(output)
+                    output.flush()
+                }
             }
+            if (destFile.exists()) {
+                destFile.delete()
+            }
+            if (!tempFile.renameTo(destFile)) {
+                tempFile.copyTo(destFile, overwrite = true)
+                tempFile.delete()
+            }
+        } catch (e: Exception) {
+            runCatching { tempFile.delete() }
+            throw e
         }
         return maybeDownscaleAdaptiveImage(destFile, item.mimeType, quality, item.id)
     }
@@ -1450,6 +1757,190 @@ class DriveRepository(private val context: Context) {
         }
     }
 
+    data class BatchDownloadResult(
+        val savedCount: Int,
+        val skippedFolderCount: Int,
+        val failedCount: Int,
+        val lastError: String? = null
+    )
+
+    data class BatchDownloadProgressUpdate(
+        val completedCount: Int,
+        val totalCount: Int,
+        val failedCount: Int,
+        val skippedFolderCount: Int,
+        val currentFileName: String?,
+        val bytesTransferred: Long,
+        val totalBytes: Long,
+        val activeFileId: String?,
+        val activeFileFraction: Float
+    )
+
+    suspend fun batchDownloadToDownloads(
+        items: List<FileItemEntity>,
+        onProgress: ((BatchDownloadProgressUpdate) -> Unit)? = null
+    ): Result<BatchDownloadResult> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                var savedCount = 0
+                var skippedFolderCount = 0
+                var failedCount = 0
+                var lastError: String? = null
+                val usedNames = mutableSetOf<String>()
+                val distinctItems = items.distinctBy { it.id }
+                val totalCount = distinctItems.count { !it.isFolder }.coerceAtLeast(0)
+                val totalBytes = distinctItems.filter { !it.isFolder }.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+                var cumulativeBytes = 0L
+
+                onProgress?.invoke(
+                    BatchDownloadProgressUpdate(
+                        completedCount = 0,
+                        totalCount = totalCount,
+                        failedCount = 0,
+                        skippedFolderCount = 0,
+                        currentFileName = distinctItems.firstOrNull { !it.isFolder }?.name,
+                        bytesTransferred = 0L,
+                        totalBytes = totalBytes,
+                        activeFileId = distinctItems.firstOrNull { !it.isFolder }?.id,
+                        activeFileFraction = 0f
+                    )
+                )
+
+                for (rawItem in distinctItems) {
+                    val target = if (rawItem.isShortcut) {
+                        resolveShortcutTarget(rawItem)
+                    } else {
+                        rawItem
+                    }
+                    if (target == null || target.isFolder) {
+                        skippedFolderCount++
+                        continue
+                    }
+
+                    onProgress?.invoke(
+                        BatchDownloadProgressUpdate(
+                            completedCount = savedCount,
+                            totalCount = totalCount,
+                            failedCount = failedCount,
+                            skippedFolderCount = skippedFolderCount,
+                            currentFileName = target.name,
+                            bytesTransferred = cumulativeBytes,
+                            totalBytes = totalBytes,
+                            activeFileId = rawItem.id,
+                            activeFileFraction = 0.05f
+                        )
+                    )
+
+                    var copiedForFile = 0L
+                    val downloadResult = runCatching {
+                        val sourceFile = ensureCachedFile(target, forceOriginal = true).getOrThrow()
+                        val fileLength = sourceFile.length().coerceAtLeast(target.sizeBytes.coerceAtLeast(1L))
+                        val uniqueName = makeUniqueFileName(target.name, usedNames)
+                        val mimeType = target.mimeType.ifBlank { "application/octet-stream" }
+
+                        val copyWithProgress: (java.io.InputStream, java.io.OutputStream) -> Unit = { input, out ->
+                            val buffer = ByteArray(16 * 1024)
+                            var lastEmit = 0L
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                out.write(buffer, 0, read)
+                                copiedForFile += read
+                                if (onProgress != null && (copiedForFile - lastEmit >= 32 * 1024L || copiedForFile >= fileLength)) {
+                                    val fraction = (copiedForFile.toFloat() / fileLength.toFloat()).coerceIn(0f, 1f)
+                                    onProgress(
+                                        BatchDownloadProgressUpdate(
+                                            completedCount = savedCount,
+                                            totalCount = totalCount,
+                                            failedCount = failedCount,
+                                            skippedFolderCount = skippedFolderCount,
+                                            currentFileName = target.name,
+                                            bytesTransferred = (cumulativeBytes + copiedForFile).coerceAtMost(
+                                                totalBytes.coerceAtLeast(cumulativeBytes + copiedForFile)
+                                            ),
+                                            totalBytes = totalBytes.coerceAtLeast(cumulativeBytes + copiedForFile),
+                                            activeFileId = rawItem.id,
+                                            activeFileFraction = fraction
+                                        )
+                                    )
+                                    lastEmit = copiedForFile
+                                }
+                            }
+                            out.flush()
+                        }
+
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            val values = ContentValues().apply {
+                                put(MediaStore.Downloads.DISPLAY_NAME, uniqueName)
+                                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/PocketDrive")
+                            }
+                            val insertedUri = context.contentResolver.insert(
+                                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                                values
+                            ) ?: error("Unable to create Downloads entry for $uniqueName")
+                            try {
+                                context.contentResolver.openOutputStream(insertedUri)?.use { out ->
+                                    sourceFile.inputStream().use { input -> copyWithProgress(input, out) }
+                                } ?: error("Unable to write $uniqueName to Downloads")
+                            } catch (e: Exception) {
+                                runCatching { context.contentResolver.delete(insertedUri, null, null) }
+                                throw e
+                            }
+                        } else {
+                            val dir = File(context.cacheDir, "downloads").apply { mkdirs() }
+                            val dest = File(dir, uniqueName)
+                            sourceFile.inputStream().use { input ->
+                                FileOutputStream(dest).use { out -> copyWithProgress(input, out) }
+                            }
+                        }
+                    }
+
+                    cumulativeBytes += if (copiedForFile > 0L) copiedForFile else target.sizeBytes.coerceAtLeast(0L)
+                    if (downloadResult.isSuccess) {
+                        savedCount++
+                    } else {
+                        failedCount++
+                        lastError = downloadResult.exceptionOrNull()?.message
+                    }
+                    onProgress?.invoke(
+                        BatchDownloadProgressUpdate(
+                            completedCount = savedCount,
+                            totalCount = totalCount,
+                            failedCount = failedCount,
+                            skippedFolderCount = skippedFolderCount,
+                            currentFileName = target.name,
+                            bytesTransferred = cumulativeBytes,
+                            totalBytes = totalBytes.coerceAtLeast(cumulativeBytes),
+                            activeFileId = rawItem.id,
+                            activeFileFraction = 1f
+                        )
+                    )
+                }
+
+                BatchDownloadResult(
+                    savedCount = savedCount,
+                    skippedFolderCount = skippedFolderCount,
+                    failedCount = failedCount,
+                    lastError = lastError
+                )
+            }
+        }
+
+    private fun makeUniqueFileName(rawName: String, usedNames: MutableSet<String>): String {
+        val clean = sanitizeFileName(rawName).ifBlank { "file" }
+        if (usedNames.add(clean.lowercase())) return clean
+        val dotIdx = clean.lastIndexOf('.')
+        val base = if (dotIdx > 0) clean.substring(0, dotIdx) else clean
+        val ext = if (dotIdx > 0) clean.substring(dotIdx) else ""
+        var counter = 1
+        while (true) {
+            val candidate = "$base ($counter)$ext"
+            if (usedNames.add(candidate.lowercase())) return candidate
+            counter++
+        }
+    }
+
     suspend fun prepareFileForSharing(item: FileItemEntity): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val cached = ensureCachedFile(item).getOrThrow()
@@ -1519,6 +2010,7 @@ class DriveRepository(private val context: Context) {
                 if (updatedEntities.isNotEmpty()) {
                     db.withTransaction {
                         dao.upsertAll(updatedEntities)
+                        updatedEntities.forEach { cacheDao.deleteByFileId(it.id) }
                     }
                 }
             }
@@ -1694,8 +2186,13 @@ class DriveRepository(private val context: Context) {
             dao.getAllFilesSnapshot().forEach { item ->
                 item.localCachePath?.let { path -> cachedFiles += File(path) }
             }
+            cacheDao.getAllSnapshot().forEach { entry ->
+                entry.localPath.takeIf { it.isNotBlank() }?.let { path -> cachedFiles += File(path) }
+            }
+            cacheDao.clearAll()
             dao.clearAllFiles()
         }
+        DriveSyncScheduler.cancelOfflineCacheWork(context)
         cachedFiles.forEach { file -> runCatching { file.delete() } }
     }
 
@@ -1732,6 +2229,7 @@ class DriveRepository(private val context: Context) {
                 val hasLocalFile = item.localCachePath?.let { File(it).exists() } == true
                 if (!item.isFolder && !hasLocalFile) {
                     dao.deleteById(item.id)
+                    cacheDao.deleteByFileId(item.id)
                 } else {
                     dao.upsert(
                         item.copy(
@@ -1743,6 +2241,7 @@ class DriveRepository(private val context: Context) {
                 }
             }
         }
+        DriveSyncScheduler.cancelOfflineCacheWork(context)
         prefs.switchToLocalVault()
     }
 
@@ -1754,6 +2253,7 @@ class DriveRepository(private val context: Context) {
                 val hasLocalFile = item.localCachePath?.let { File(it).exists() } == true
                 if (!item.isFolder && !hasLocalFile) {
                     dao.deleteById(item.id)
+                    cacheDao.deleteByFileId(item.id)
                 } else {
                     dao.upsert(
                         item.copy(
@@ -1765,6 +2265,7 @@ class DriveRepository(private val context: Context) {
                 }
             }
         }
+        DriveSyncScheduler.cancelOfflineCacheWork(context)
         prefs.disconnectServer(removeCurrentAccount = true)
     }
 
@@ -1936,10 +2437,12 @@ class DriveRepository(private val context: Context) {
                 if (runCatching { f.delete() }.getOrDefault(false)) {
                     total -= size
                     dao.upsert(item.copy(localCachePath = null))
+                    cacheDao.deleteByFileId(item.id)
                     evicted++
                 }
             } else {
                 dao.upsert(item.copy(localCachePath = null))
+                cacheDao.deleteByFileId(item.id)
             }
         }
         evicted
@@ -1961,6 +2464,7 @@ class DriveRepository(private val context: Context) {
                 }
             }
             dao.upsert(item.copy(localCachePath = null))
+            cacheDao.deleteByFileId(item.id)
         }
         val previewDir = File(context.cacheDir, "adaptive_previews")
         if (previewDir.exists()) {

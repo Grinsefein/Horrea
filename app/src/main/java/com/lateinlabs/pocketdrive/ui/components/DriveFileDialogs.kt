@@ -535,7 +535,18 @@ fun MoveItemDialog(
     onConfirmMove: (String?) -> Unit
 ) {
     val validTargets = remember(allFolders, excludedIds, currentParentId) {
-        allFolders.filter { it.id !in excludedIds && it.id != currentParentId }
+        val childrenByParent = allFolders.groupBy { it.parentId }
+        val forbidden = excludedIds.toMutableSet()
+        val queue = ArrayDeque(excludedIds)
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            childrenByParent[current].orEmpty().forEach { child ->
+                if (forbidden.add(child.id)) {
+                    queue.add(child.id)
+                }
+            }
+        }
+        allFolders.filter { it.id !in forbidden && it.id != currentParentId }
     }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -550,7 +561,9 @@ fun MoveItemDialog(
                         ListItem(
                             headlineContent = { Text("My Drive (Root)") },
                             leadingContent = { Icon(Icons.Filled.Folder, contentDescription = null) },
-                            modifier = Modifier.clickable { onConfirmMove(null) }
+                            modifier = Modifier
+                                .clickable { onConfirmMove(null) }
+                                .testTag("move_target_root")
                         )
                     }
                 }
@@ -558,7 +571,9 @@ fun MoveItemDialog(
                     ListItem(
                         headlineContent = { Text(folder.name) },
                         leadingContent = { Icon(Icons.Filled.Folder, contentDescription = null) },
-                        modifier = Modifier.clickable { onConfirmMove(folder.id) }
+                        modifier = Modifier
+                            .clickable { onConfirmMove(folder.id) }
+                            .testTag("move_target_${folder.id}")
                     )
                 }
                 if (validTargets.isEmpty() && currentParentId == null) {

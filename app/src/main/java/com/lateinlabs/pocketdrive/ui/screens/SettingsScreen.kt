@@ -1,6 +1,15 @@
 package com.lateinlabs.pocketdrive.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -55,6 +64,8 @@ import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -102,6 +113,7 @@ import com.lateinlabs.pocketdrive.ui.components.DriveGoogleRingAvatar
 import com.lateinlabs.pocketdrive.ui.components.GuestShareLinkPromptDialog
 import com.lateinlabs.pocketdrive.ui.components.formatBytes
 import com.lateinlabs.pocketdrive.ui.components.formatRelativeDate
+import com.lateinlabs.pocketdrive.ui.theme.DriveMotion
 import com.lateinlabs.pocketdrive.ui.theme.LocalAppStrings
 import com.lateinlabs.pocketdrive.ui.theme.ThemeColorPreset
 import com.lateinlabs.pocketdrive.ui.theme.ThemeMode
@@ -133,6 +145,7 @@ fun SettingsScreen(
     onPickBackupFolder: () -> Unit = {},
     onRunBackupNow: () -> Unit = {},
     onAutoPurgeChange: (Boolean) -> Unit = {},
+    onTrashRetentionDaysChange: (Int) -> Unit = {},
     onNetworkPolicyChange: (SyncNetworkPolicy) -> Unit = {},
     onDownloadQualityWifiChange: (DownloadQuality) -> Unit = {},
     onDownloadQualityMeteredChange: (DownloadQuality) -> Unit = {},
@@ -408,10 +421,16 @@ fun SettingsScreen(
             ListItem(
                 headlineContent = { Text("Auto-purge Trash & Spam") },
                 supportingContent = {
-                    Text(
-                        if (cfg.autoPurgeEnabled) "Delete items older than 30 days automatically"
-                        else "Keep Trash & Spam items until deleted manually"
-                    )
+                    AnimatedContent(
+                        targetState = cfg.autoPurgeEnabled to cfg.trashRetentionDays,
+                        transitionSpec = { fadeIn(DriveMotion.effectsDefault()) togetherWith fadeOut(DriveMotion.effectsDefault()) },
+                        label = "auto_purge_summary"
+                    ) { (enabled, days) ->
+                        Text(
+                            if (enabled) "Delete items older than $days days automatically"
+                            else "Keep Trash & Spam items until deleted manually"
+                        )
+                    }
                 },
                 leadingContent = { Icon(Icons.Filled.DeleteOutline, contentDescription = null) },
                 trailingContent = {
@@ -430,6 +449,65 @@ fun SettingsScreen(
                     onAutoPurgeChange(!cfg.autoPurgeEnabled)
                 }
             )
+
+            AnimatedVisibility(
+                visible = cfg.autoPurgeEnabled,
+                enter = fadeIn(DriveMotion.effectsDefault()) + expandVertically(DriveMotion.spatialDefault()),
+                exit = fadeOut(DriveMotion.effectsDefault()) + shrinkVertically(DriveMotion.spatialDefault())
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 56.dp, end = 16.dp, bottom = 12.dp)
+                        .testTag("settings_trash_retention_section")
+                ) {
+                    Text(
+                        text = "Retention period",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 6.dp)
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        listOf(15, 30, 60).forEach { days ->
+                            val selected = cfg.trashRetentionDays == days
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    haptic(HapticFeedbackType.TextHandleMove)
+                                    onTrashRetentionDaysChange(days)
+                                },
+                                label = {
+                                    Text(
+                                        text = "$days days",
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                    )
+                                },
+                                leadingIcon = if (selected) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Filled.CheckCircle,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                } else null,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    selectedLeadingIconColor = MaterialTheme.colorScheme.onSecondaryContainer
+                                ),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("settings_retention_${days}_chip")
+                            )
+                        }
+                    }
+                }
+            }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 

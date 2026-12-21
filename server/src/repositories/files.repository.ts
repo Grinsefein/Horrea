@@ -29,6 +29,11 @@ export class FilesRepository {
   private readonly deleteFileByIdUserStmt = db.prepare('DELETE FROM files WHERE id = ? AND user_id = ?');
   private readonly getParentIdStmt = db.prepare('SELECT parent_id FROM files WHERE id = ? AND user_id = ?');
   private readonly updateUserNameStmt = db.prepare('UPDATE users SET name = ?, updated_at = ? WHERE id = ?');
+  private readonly listFilesForBreakdownStmt = db.prepare(`
+    SELECT name, mime_type, size_bytes, is_trashed, is_spam
+    FROM files
+    WHERE user_id = ? AND is_folder = 0
+  `);
 
   getUserById(userId: string): Record<string, any> | undefined {
     return this.getUserByIdStmt.get(userId) as Record<string, any> | undefined;
@@ -83,6 +88,22 @@ export class FilesRepository {
 
   updateUserName(userId: string, name: string, now: number): void {
     this.updateUserNameStmt.run(name, now, userId);
+  }
+
+  listFilesForBreakdown(userId: string): Array<{
+    name: string;
+    mime_type: string;
+    size_bytes: number;
+    is_trashed: number;
+    is_spam: number;
+  }> {
+    return this.listFilesForBreakdownStmt.all(userId) as unknown as Array<{
+      name: string;
+      mime_type: string;
+      size_bytes: number;
+      is_trashed: number;
+      is_spam: number;
+    }>;
   }
 }
 

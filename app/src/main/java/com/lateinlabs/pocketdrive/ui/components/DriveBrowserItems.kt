@@ -3,9 +3,14 @@ package com.lateinlabs.pocketdrive.ui.components
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -14,6 +19,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -61,6 +68,7 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
@@ -91,6 +99,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -100,7 +109,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.lateinlabs.pocketdrive.R
+import com.lateinlabs.pocketdrive.data.local.CachedFileEntity
 import com.lateinlabs.pocketdrive.data.local.FileItemEntity
+import com.lateinlabs.pocketdrive.data.local.OfflineCacheStatus
 import com.lateinlabs.pocketdrive.data.local.SortOption
 import com.lateinlabs.pocketdrive.data.local.StorageMode
 import com.lateinlabs.pocketdrive.data.local.SyncStatus
@@ -151,6 +162,7 @@ internal fun FilePreviewPlaceholderGraphic(item: FileItemEntity) {
 internal fun DriveActivityFeedCard(
     item: FileItemEntity,
     isSelected: Boolean,
+    isSelectionMode: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onMoreClick: () -> Unit,
@@ -208,12 +220,23 @@ internal fun DriveActivityFeedCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                IconButton(onClick = onMoreClick) {
+                if (isSelectionMode) {
                     Icon(
-                        imageVector = Icons.Filled.MoreVert,
-                        contentDescription = "More actions for ${item.name}",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        imageVector = if (isSelected) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                        contentDescription = if (isSelected) "Selected" else "Not selected",
+                        tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .padding(10.dp)
+                            .size(22.dp)
                     )
+                } else {
+                    IconButton(onClick = onMoreClick) {
+                        Icon(
+                            imageVector = Icons.Filled.MoreVert,
+                            contentDescription = "More actions for ${item.name}",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
 
@@ -287,10 +310,15 @@ internal fun DriveActivityFeedCard(
 internal fun DriveListItemRow(
     item: FileItemEntity,
     isSelected: Boolean,
+    isSelectionMode: Boolean = false,
     isTrashView: Boolean,
     isSpamView: Boolean = false,
     isReadOnly: Boolean,
     showActivitySubtitle: Boolean,
+    retentionDays: Int = 30,
+    cacheEntry: CachedFileEntity? = null,
+    transferProgress: Float? = null,
+    transferLabel: String? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onMoreClick: () -> Unit,
@@ -303,6 +331,17 @@ internal fun DriveListItemRow(
     val cachedImg = item.localCachePath?.let { File(it) }?.takeIf {
         it.exists() && item.mimeType.startsWith("image/")
     }
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = when {
+            isPressed -> 0.965f
+            isSelected -> 0.985f
+            else -> 1f
+        },
+        animationSpec = DriveMotion.bouncySpring(),
+        label = "row_press_selection_scale"
+    )
     val rowBg by animateColorAsState(
         targetValue = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
         else MaterialTheme.colorScheme.background,
@@ -310,18 +349,35 @@ internal fun DriveListItemRow(
         label = "row_selection_bg"
     )
 
-    Row(
+    val animatedTransfer by animateFloatAsState(
+        targetValue = (transferProgress ?: 0f).coerceIn(0f, 1f),
+        animationSpec = DriveMotion.spatialDefault(),
+        label = "row_transfer_progress"
+    )
+    val isPendingUpload = !item.isFolder && item.syncStatus == SyncStatus.PENDING_UPLOAD.name
+
+    Column(
         modifier = modifier
             .fillMaxWidth()
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
             .padding(horizontal = 8.dp, vertical = 2.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(rowBg)
             .combinedClickable(
+                interactionSource = interactionSource,
+                indication = androidx.compose.material3.ripple(bounded = true),
                 onClick = onClick,
                 onLongClick = onLongClick
             )
-            .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)
-            .testTag("file_row_${item.id}"),
+            .testTag("file_row_${item.id}")
+    ) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
@@ -331,29 +387,40 @@ internal fun DriveListItemRow(
                 .background(if (cachedImg != null) MaterialTheme.colorScheme.surfaceContainerLowest else visual.containerTint),
             contentAlignment = Alignment.Center
         ) {
-            if (isSelected) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.primary),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.CheckCircle,
-                        contentDescription = "Selected",
-                        tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(22.dp)
+            AnimatedContent(
+                targetState = isSelected,
+                transitionSpec = {
+                    (scaleIn(initialScale = 0.65f, animationSpec = DriveMotion.bouncySpring()) +
+                        fadeIn(DriveMotion.effectsDefault())) togetherWith
+                        (scaleOut(targetScale = 0.72f, animationSpec = DriveMotion.spatialFast()) +
+                            fadeOut(DriveMotion.effectsDefault()))
+                },
+                label = "row_leading_check_morph"
+            ) { selected ->
+                if (selected) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.primary),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.CheckCircle,
+                            contentDescription = "Selected",
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                } else if (cachedImg != null) {
+                    AsyncImage(
+                        model = cachedImg,
+                        contentDescription = item.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
                     )
+                } else {
+                    DriveFileTypeBadge(item = item, size = 24.dp)
                 }
-            } else if (cachedImg != null) {
-                AsyncImage(
-                    model = cachedImg,
-                    contentDescription = item.name,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                DriveFileTypeBadge(item = item, size = 24.dp)
             }
         }
 
@@ -390,14 +457,51 @@ internal fun DriveListItemRow(
             }
             Spacer(Modifier.height(2.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (item.isOfflinePinned && !item.isFolder) {
-                    Icon(
-                        imageVector = Icons.Filled.OfflinePin,
-                        contentDescription = "Available offline",
-                        tint = driveColors.sheetGreen,
-                        modifier = Modifier.size(13.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
+                val cacheStatus = cacheEntry?.status
+                if (!item.isFolder && (item.isOfflinePinned || cacheStatus != null)) {
+                    when (cacheStatus) {
+                        OfflineCacheStatus.QUEUED.name,
+                        OfflineCacheStatus.DOWNLOADING.name -> {
+                            Icon(
+                                imageVector = Icons.Filled.Sync,
+                                contentDescription = if (cacheStatus == OfflineCacheStatus.DOWNLOADING.name) {
+                                    "Downloading offline"
+                                } else {
+                                    "Queued for offline"
+                                },
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        OfflineCacheStatus.STALE.name -> {
+                            Icon(
+                                imageVector = Icons.Filled.OfflinePin,
+                                contentDescription = "Cached offline, update pending",
+                                tint = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        OfflineCacheStatus.FAILED.name -> {
+                            Icon(
+                                imageVector = Icons.Filled.ErrorOutline,
+                                contentDescription = "Offline cache retry pending",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        else -> if (item.isOfflinePinned || cacheStatus == OfflineCacheStatus.CACHED.name) {
+                            Icon(
+                                imageVector = Icons.Filled.OfflinePin,
+                                contentDescription = "Available offline",
+                                tint = driveColors.sheetGreen,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                        }
+                    }
                 }
                 if (item.syncStatus == SyncStatus.CONFLICT.name) {
                     Icon(
@@ -416,47 +520,160 @@ internal fun DriveListItemRow(
                     )
                     Spacer(Modifier.width(4.dp))
                 }
+                val cacheSuffix = when (cacheStatus) {
+                    OfflineCacheStatus.QUEUED.name -> " · Queued offline"
+                    OfflineCacheStatus.DOWNLOADING.name -> " · Caching…"
+                    OfflineCacheStatus.STALE.name -> " · Update pending"
+                    OfflineCacheStatus.FAILED.name -> " · Offline retry"
+                    else -> ""
+                }
+                val transferSuffix = when {
+                    transferLabel != null && transferProgress != null ->
+                        " · $transferLabel ${(transferProgress * 100f).toInt().coerceIn(0, 100)}%"
+                    transferLabel != null -> " · $transferLabel"
+                    else -> ""
+                }
+                val safeRetention = retentionDays.coerceIn(1, 365).toLong()
+                val trashDaysLeft = if (isTrashView) {
+                    val trashedMs = item.trashedAt ?: item.updatedAt
+                    val elapsedDays = ((System.currentTimeMillis() - trashedMs).coerceAtLeast(0L)) / 86_400_000L
+                    (safeRetention - elapsedDays).coerceAtLeast(0L).toInt()
+                } else {
+                    null
+                }
+                val isExpiringSoon = trashDaysLeft != null && trashDaysLeft <= 3
+                val warnPulseAlpha = if (isExpiringSoon) {
+                    val pulse = rememberInfiniteTransition(label = "row_expiry_pulse")
+                    val a by pulse.animateFloat(
+                        initialValue = 0.65f,
+                        targetValue = 1f,
+                        animationSpec = DriveMotion.pulseSpec(durationMs = 880),
+                        label = "row_expiry_alpha"
+                    )
+                    a
+                } else {
+                    1f
+                }
+                val trashCountdown = when (trashDaysLeft) {
+                    null -> ""
+                    0 -> " · Deletes today"
+                    1 -> " · 1 day left"
+                    else -> " · $trashDaysLeft days left"
+                }
                 val metaText = when {
+                    isTrashView && item.isFolder -> "Folder$trashCountdown"
+                    isTrashView -> "${formatBytes(item.sizeBytes)}$trashCountdown"
                     showActivitySubtitle -> "You modified · ${formatRelativeDate(item.updatedAt)}"
                     item.isFolder -> "Folder · ${formatRelativeDate(item.updatedAt)}"
-                    else -> "${formatBytes(item.sizeBytes)} · ${formatRelativeDate(item.updatedAt)}"
+                    else -> "${formatBytes(item.sizeBytes)} · ${formatRelativeDate(item.updatedAt)}$cacheSuffix$transferSuffix"
+                }
+                val metaColor = when {
+                    isExpiringSoon -> MaterialTheme.colorScheme.error
+                    transferLabel != null -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
                 }
                 Text(
                     text = metaText,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = if (isExpiringSoon) FontWeight.Medium else FontWeight.Normal,
+                    color = metaColor,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .graphicsLayer { alpha = warnPulseAlpha }
+                        .then(if (isTrashView) Modifier.testTag("trash_countdown_${item.id}") else Modifier)
                 )
             }
         }
 
-        if ((isTrashView || isSpamView) && !isReadOnly) {
-            IconButton(onClick = onRestore, modifier = Modifier.minimumInteractiveComponentSize()) {
-                Icon(
-                    Icons.Filled.RestoreFromTrash,
-                    contentDescription = if (isSpamView) "Not spam" else "Restore"
-                )
+        AnimatedContent(
+            targetState = Triple(isSelectionMode, isTrashView || isSpamView, isReadOnly),
+            transitionSpec = {
+                (fadeIn(DriveMotion.effectsDefault()) + scaleIn(initialScale = 0.8f, animationSpec = DriveMotion.bouncySpring())) togetherWith
+                    (fadeOut(DriveMotion.effectsDefault()) + scaleOut(targetScale = 0.8f, animationSpec = DriveMotion.spatialFast()))
+            },
+            label = "row_trailing_actions_morph"
+        ) { (selecting, inBin, readOnly) ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (selecting) {
+                    val checkScale by animateFloatAsState(
+                        targetValue = if (isSelected) 1.16f else 1f,
+                        animationSpec = DriveMotion.bouncySpring(),
+                        label = "trailing_check_bounce"
+                    )
+                    Icon(
+                        imageVector = if (isSelected) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                        contentDescription = if (isSelected) "Selected" else "Not selected",
+                        tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .padding(horizontal = 12.dp)
+                            .size(22.dp)
+                            .graphicsLayer {
+                                scaleX = checkScale
+                                scaleY = checkScale
+                            }
+                    )
+                } else if (inBin && !readOnly) {
+                    IconButton(onClick = onRestore, modifier = Modifier.minimumInteractiveComponentSize()) {
+                        Icon(
+                            Icons.Filled.RestoreFromTrash,
+                            contentDescription = if (isSpamView) "Not spam" else "Restore"
+                        )
+                    }
+                    IconButton(onClick = onDeleteForever, modifier = Modifier.minimumInteractiveComponentSize()) {
+                        Icon(
+                            Icons.Filled.DeleteForever,
+                            contentDescription = "Delete forever",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
+                } else if (!inBin) {
+                    IconButton(
+                        onClick = onMoreClick,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("more_button_${item.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.MoreVert,
+                            contentDescription = "More actions for ${item.name}",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
             }
-            IconButton(onClick = onDeleteForever, modifier = Modifier.minimumInteractiveComponentSize()) {
-                Icon(
-                    Icons.Filled.DeleteForever,
-                    contentDescription = "Delete forever",
-                    tint = MaterialTheme.colorScheme.error
-                )
-            }
-        } else if (!isTrashView && !isSpamView) {
-            IconButton(
-                onClick = onMoreClick,
+        }
+    }
+        AnimatedVisibility(
+            visible = transferProgress != null || isPendingUpload,
+            enter = fadeIn(DriveMotion.effectsDefault()) + expandVertically(DriveMotion.spatialFast()),
+            exit = fadeOut(DriveMotion.effectsDefault()) + shrinkVertically(DriveMotion.spatialFast())
+        ) {
+            Box(
                 modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag("more_button_${item.id}")
+                    .fillMaxWidth()
+                    .padding(start = 70.dp, end = 16.dp, bottom = 6.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Filled.MoreVert,
-                    contentDescription = "More actions for ${item.name}",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                if (transferProgress != null) {
+                    LinearProgressIndicator(
+                        progress = { animatedTransfer },
+                        strokeCap = StrokeCap.Round,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .testTag("row_progress_${item.id}")
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        strokeCap = StrokeCap.Round,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .testTag("row_progress_${item.id}")
+                    )
+                }
             }
         }
     }
@@ -467,6 +684,10 @@ internal fun DriveListItemRow(
 internal fun DriveGridCard(
     item: FileItemEntity,
     isSelected: Boolean,
+    isSelectionMode: Boolean = false,
+    isTrashView: Boolean = false,
+    retentionDays: Int = 30,
+    transferProgress: Float? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onMoreClick: () -> Unit,
@@ -477,24 +698,48 @@ internal fun DriveGridCard(
     val cachedImg = item.localCachePath?.let { File(it) }?.takeIf {
         it.exists() && item.mimeType.startsWith("image/")
     }
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val cardScale by animateFloatAsState(
+        targetValue = when {
+            isPressed -> 0.94f
+            isSelected -> 0.96f
+            else -> 1f
+        },
+        animationSpec = DriveMotion.bouncySpring(),
+        label = "grid_card_scale"
+    )
+    val cardContainer by animateColorAsState(
+        targetValue = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+        else MaterialTheme.colorScheme.surfaceContainerLow,
+        animationSpec = DriveMotion.effectsDefault(),
+        label = "grid_card_bg"
+    )
+    val gridDaysLeft = if (isTrashView) {
+        val elapsedDays = ((System.currentTimeMillis() - (item.trashedAt ?: item.updatedAt)).coerceAtLeast(0L)) / 86_400_000L
+        (retentionDays.coerceIn(1, 365).toLong() - elapsedDays).coerceAtLeast(0L).toInt()
+    } else null
 
     Card(
         modifier = modifier
             .fillMaxWidth()
+            .graphicsLayer {
+                scaleX = cardScale
+                scaleY = cardScale
+            }
             .then(
                 if (isSelected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(22.dp))
                 else Modifier
             )
             .combinedClickable(
+                interactionSource = interactionSource,
+                indication = androidx.compose.material3.ripple(bounded = true),
                 onClick = onClick,
                 onLongClick = onLongClick
             )
             .testTag("file_grid_${item.id}"),
         shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
-            else MaterialTheme.colorScheme.surfaceContainerLow
-        )
+        colors = CardDefaults.cardColors(containerColor = cardContainer)
     ) {
         Column {
             Box(
@@ -520,17 +765,22 @@ internal fun DriveGridCard(
                     FilePreviewPlaceholderGraphic(item = item)
                 }
 
-                if (isSelected) {
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = isSelectionMode || isSelected,
+                    enter = scaleIn(initialScale = 0.5f, animationSpec = DriveMotion.bouncySpring()) + fadeIn(DriveMotion.effectsDefault()),
+                    exit = scaleOut(targetScale = 0.5f, animationSpec = DriveMotion.spatialFast()) + fadeOut(DriveMotion.effectsDefault()),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                ) {
                     Icon(
-                        imageVector = Icons.Filled.CheckCircle,
-                        contentDescription = "Selected",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(8.dp)
-                            .size(22.dp)
+                        imageVector = if (isSelected) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                        contentDescription = if (isSelected) "Selected" else "Not selected",
+                        tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp)
                     )
-                } else if (item.isStarred) {
+                }
+                if (!isSelectionMode && !isSelected && item.isStarred) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
@@ -553,7 +803,7 @@ internal fun DriveGridCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 12.dp, end = 2.dp, bottom = 8.dp),
+                    .padding(start = 12.dp, end = if (isSelectionMode) 12.dp else 2.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 DriveFileTypeBadge(item = item, size = 18.dp)
@@ -565,19 +815,66 @@ internal fun DriveGridCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    val subtitleText = when {
+                        gridDaysLeft != null -> when (gridDaysLeft) {
+                            0 -> "Deletes today"
+                            1 -> "1 day left"
+                            else -> "$gridDaysLeft days left"
+                        }
+                        item.isFolder -> "Folder"
+                        else -> formatBytes(item.sizeBytes)
+                    }
                     Text(
-                        text = if (item.isFolder) "Folder" else formatBytes(item.sizeBytes),
+                        text = subtitleText,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (gridDaysLeft != null && gridDaysLeft <= 3) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1
                     )
                 }
-                IconButton(onClick = onMoreClick) {
-                    Icon(
-                        imageVector = Icons.Filled.MoreVert,
-                        contentDescription = "More actions",
-                        modifier = Modifier.size(18.dp)
-                    )
+                if (!isSelectionMode) {
+                    IconButton(onClick = onMoreClick) {
+                        Icon(
+                            imageVector = Icons.Filled.MoreVert,
+                            contentDescription = "More actions",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+            AnimatedVisibility(
+                visible = transferProgress != null || (!item.isFolder && item.syncStatus == SyncStatus.PENDING_UPLOAD.name),
+                enter = fadeIn(DriveMotion.effectsDefault()) + expandVertically(DriveMotion.spatialFast()),
+                exit = fadeOut(DriveMotion.effectsDefault()) + shrinkVertically(DriveMotion.spatialFast())
+            ) {
+                val animatedGridTransfer by animateFloatAsState(
+                    targetValue = (transferProgress ?: 0f).coerceIn(0f, 1f),
+                    animationSpec = DriveMotion.spatialDefault(),
+                    label = "grid_transfer_progress"
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 8.dp)
+                ) {
+                    if (transferProgress != null) {
+                        LinearProgressIndicator(
+                            progress = { animatedGridTransfer },
+                            strokeCap = StrokeCap.Round,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            strokeCap = StrokeCap.Round,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                        )
+                    }
                 }
             }
         }

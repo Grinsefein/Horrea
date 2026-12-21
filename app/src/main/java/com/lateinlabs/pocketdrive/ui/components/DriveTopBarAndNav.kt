@@ -2,16 +2,21 @@ package com.lateinlabs.pocketdrive.ui.components
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +25,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,8 +45,11 @@ import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudQueue
+import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Deselect
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderShared
 import androidx.compose.material.icons.filled.GridView
@@ -51,6 +60,7 @@ import androidx.compose.material.icons.filled.OfflinePin
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Report
+import androidx.compose.material.icons.filled.RestoreFromTrash
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Settings
@@ -61,6 +71,7 @@ import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.People
 import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.FilterChip
@@ -85,11 +96,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -106,6 +119,7 @@ import com.lateinlabs.pocketdrive.ui.theme.LocalAppStrings
 @Composable
 fun DriveTopSearchBar(
     uiState: DriveUiState,
+    showInlineBatchActions: Boolean = false,
     onMenuClick: () -> Unit,
     onBackClick: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
@@ -115,15 +129,27 @@ fun DriveTopSearchBar(
     onAccountClick: () -> Unit,
     onClearSelection: () -> Unit,
     onSelectAll: () -> Unit,
+    onBatchDownload: () -> Unit = {},
     onBatchStar: () -> Unit,
     onBatchMove: () -> Unit,
-    onBatchTrash: () -> Unit
+    onBatchTrash: () -> Unit,
+    onBatchRestore: () -> Unit = {},
+    onBatchDeleteForever: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     val isSelfHosted = uiState.config.activeMode == StorageMode.SELF_HOSTED
     val isReadOnly = uiState.config.readOnlyMode
     val showBack = uiState.isSearchActive || uiState.drawerDestination != null
-    val isSelectionMode = uiState.selectedIds.isNotEmpty()
+    val isSelectionMode = uiState.isSelectionMode
+    val isTrashOrSpam = uiState.drawerDestination == DrawerDestination.TRASH ||
+        uiState.drawerDestination == DrawerDestination.SPAM
+    val isSpamView = uiState.drawerDestination == DrawerDestination.SPAM
+    val selectedItems = uiState.displayedItems.filter { it.id in uiState.selectedIds }
+    val hasSelection = uiState.selectedIds.isNotEmpty()
+    val hasDownloadableFiles = selectedItems.any { !it.isFolder }
+    val allSelectedStarred = selectedItems.isNotEmpty() && selectedItems.all { it.isStarred }
+    val allDisplayedSelected = uiState.displayedItems.isNotEmpty() &&
+        uiState.selectedIds.containsAll(uiState.displayedItems.map { it.id })
 
     Column(
         modifier = Modifier
@@ -149,7 +175,8 @@ fun DriveTopSearchBar(
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(54.dp),
+                        .height(54.dp)
+                        .testTag("selection_top_bar"),
                     shape = RoundedCornerShape(28.dp),
                     color = MaterialTheme.colorScheme.primaryContainer,
                     tonalElevation = 3.dp,
@@ -161,48 +188,128 @@ fun DriveTopSearchBar(
                             .padding(horizontal = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        IconButton(onClick = onClearSelection) {
+                        IconButton(
+                            onClick = onClearSelection,
+                            modifier = Modifier.testTag("selection_bar_close")
+                        ) {
                             Icon(
                                 imageVector = Icons.Filled.Close,
                                 contentDescription = "Clear selection",
                                 tint = MaterialTheme.colorScheme.onPrimaryContainer
                             )
                         }
-                        Text(
-                            text = "${uiState.selectedIds.size} selected",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        AnimatedContent(
+                            targetState = uiState.selectedIds.size,
+                            transitionSpec = {
+                                (slideInVertically(DriveMotion.bouncyIntOffset()) { if (targetState > initialState) it / 2 else -it / 2 } +
+                                    fadeIn(DriveMotion.effectsDefault())) togetherWith
+                                    (slideOutVertically(DriveMotion.spatialFast()) { if (targetState > initialState) -it / 2 else it / 2 } +
+                                        fadeOut(DriveMotion.effectsDefault()))
+                            },
+                            label = "selection_count_roll",
                             modifier = Modifier.weight(1f)
-                        )
-                        IconButton(onClick = onSelectAll) {
+                        ) { count ->
+                            Text(
+                                text = if (count > 0) "$count selected" else "Select items",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(
+                            onClick = onSelectAll,
+                            enabled = uiState.displayedItems.isNotEmpty(),
+                            modifier = Modifier.testTag("selection_bar_select_all")
+                        ) {
                             Icon(
-                                imageVector = Icons.Filled.SelectAll,
-                                contentDescription = "Select all",
+                                imageVector = if (allDisplayedSelected) Icons.Filled.Deselect else Icons.Filled.SelectAll,
+                                contentDescription = if (allDisplayedSelected) "Deselect all" else "Select all",
                                 tint = MaterialTheme.colorScheme.onPrimaryContainer
                             )
                         }
-                        if (!isReadOnly) {
-                            IconButton(onClick = onBatchStar) {
-                                Icon(
-                                    imageVector = Icons.Filled.Star,
-                                    contentDescription = "Star selected",
-                                    tint = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
-                            }
-                            IconButton(onClick = onBatchMove) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.DriveFileMove,
-                                    contentDescription = "Move selected",
-                                    tint = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
-                            }
-                            IconButton(onClick = onBatchTrash) {
-                                Icon(
-                                    imageVector = Icons.Filled.DeleteOutline,
-                                    contentDescription = "Move selected to trash",
-                                    tint = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
+                        if (showInlineBatchActions) {
+                            if (isTrashOrSpam) {
+                                if (!isReadOnly) {
+                                    IconButton(
+                                        onClick = onBatchRestore,
+                                        enabled = hasSelection,
+                                        modifier = Modifier.testTag("batch_restore_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.RestoreFromTrash,
+                                            contentDescription = if (isSpamView) "Not spam" else "Restore selected",
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = onBatchDeleteForever,
+                                        enabled = hasSelection,
+                                        modifier = Modifier.testTag("batch_delete_forever_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.DeleteForever,
+                                            contentDescription = "Delete selected forever",
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                }
+                            } else {
+                                IconButton(
+                                    onClick = onBatchDownload,
+                                    enabled = hasDownloadableFiles && !uiState.isBatchDownloading,
+                                    modifier = Modifier.testTag("batch_download_button")
+                                ) {
+                                    if (uiState.isBatchDownloading) {
+                                        CircularProgressIndicator(
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(18.dp),
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Filled.Download,
+                                            contentDescription = "Download selected",
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    }
+                                }
+                                if (!isReadOnly) {
+                                    IconButton(
+                                        onClick = onBatchStar,
+                                        enabled = hasSelection,
+                                        modifier = Modifier.testTag("batch_star_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (allSelectedStarred) Icons.Outlined.StarBorder else Icons.Filled.Star,
+                                            contentDescription = if (allSelectedStarred) "Unstar selected" else "Star selected",
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = onBatchMove,
+                                        enabled = hasSelection,
+                                        modifier = Modifier.testTag("batch_move_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.DriveFileMove,
+                                            contentDescription = "Move selected",
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = onBatchTrash,
+                                        enabled = hasSelection,
+                                        modifier = Modifier.testTag("batch_delete_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.DeleteOutline,
+                                            contentDescription = "Move selected to trash",
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -368,10 +475,20 @@ fun DriveTopSearchBar(
                         onClick = { onFilterSelect(filter) },
                         label = { Text(filter.label) },
                         leadingIcon = {
+                            val iconScale by animateFloatAsState(
+                                targetValue = if (uiState.selectedMimeFilter == filter) 1.15f else 1f,
+                                animationSpec = DriveMotion.bouncySpring(),
+                                label = "filter_chip_icon_scale"
+                            )
                             Icon(
                                 imageVector = filterIcon,
                                 contentDescription = null,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .graphicsLayer {
+                                        scaleX = iconScale
+                                        scaleY = iconScale
+                                    }
                             )
                         },
                         shape = RoundedCornerShape(12.dp),
@@ -420,18 +537,30 @@ fun DriveBottomNavigationBar(
                     unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
                 ),
                 icon = {
+                    val tabIconScale by animateFloatAsState(
+                        targetValue = if (selected) 1.14f else 1f,
+                        animationSpec = DriveMotion.bouncySpring(),
+                        label = "bottom_nav_icon_pop"
+                    )
                     val icon = when (tab) {
                         DriveTab.HOME -> if (selected) Icons.Filled.Home else Icons.Outlined.Home
                         DriveTab.STARRED -> if (selected) Icons.Filled.Star else Icons.Outlined.StarBorder
                         DriveTab.SHARED -> if (selected) Icons.Filled.People else Icons.Outlined.People
                         DriveTab.FILES -> if (selected) Icons.Filled.Folder else Icons.Outlined.Folder
                     }
-                    if (tab == DriveTab.FILES && pendingSyncCount > 0) {
-                        BadgedBox(badge = { Badge { Text("$pendingSyncCount") } }) {
+                    Box(
+                        modifier = Modifier.graphicsLayer {
+                            scaleX = tabIconScale
+                            scaleY = tabIconScale
+                        }
+                    ) {
+                        if (tab == DriveTab.FILES && pendingSyncCount > 0) {
+                            BadgedBox(badge = { Badge { Text("$pendingSyncCount") } }) {
+                                Icon(icon, contentDescription = tabLabel)
+                            }
+                        } else {
                             Icon(icon, contentDescription = tabLabel)
                         }
-                    } else {
-                        Icon(icon, contentDescription = tabLabel)
                     }
                 },
                 label = {
@@ -445,3 +574,205 @@ fun DriveBottomNavigationBar(
         }
     }
 }
+
+@Composable
+fun DriveSelectionActionBar(
+    uiState: DriveUiState,
+    onBatchDownload: () -> Unit,
+    onBatchMove: () -> Unit,
+    onBatchStar: () -> Unit,
+    onBatchTrash: () -> Unit,
+    onBatchRestore: () -> Unit,
+    onBatchDeleteForever: () -> Unit
+) {
+    val isReadOnly = uiState.config.readOnlyMode
+    val isTrashOrSpam = uiState.drawerDestination == DrawerDestination.TRASH ||
+        uiState.drawerDestination == DrawerDestination.SPAM
+    val isSpamView = uiState.drawerDestination == DrawerDestination.SPAM
+    val selectedItems = uiState.displayedItems.filter { it.id in uiState.selectedIds }
+    val hasSelection = uiState.selectedIds.isNotEmpty()
+    val hasDownloadableFiles = selectedItems.any { !it.isFolder }
+    val allSelectedStarred = selectedItems.isNotEmpty() && selectedItems.all { it.isStarred }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        tonalElevation = 4.dp,
+        shadowElevation = 8.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("selection_action_bar")
+    ) {
+        Column(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (isTrashOrSpam) {
+                    if (!isReadOnly) {
+                        SelectionBarActionButton(
+                            label = if (isSpamView) "Not spam" else "Restore",
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Filled.RestoreFromTrash,
+                                    contentDescription = if (isSpamView) "Not spam" else "Restore selected",
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            },
+                            enabled = hasSelection,
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            onClick = onBatchRestore,
+                            testTag = "batch_restore_button",
+                            modifier = Modifier.weight(1f)
+                        )
+                        SelectionBarActionButton(
+                            label = "Delete forever",
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Filled.DeleteForever,
+                                    contentDescription = "Delete selected forever",
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            },
+                            enabled = hasSelection,
+                            tint = MaterialTheme.colorScheme.error,
+                            onClick = onBatchDeleteForever,
+                            testTag = "batch_delete_forever_button",
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                } else {
+                    SelectionBarActionButton(
+                        label = if (uiState.isBatchDownloading) "Saving…" else "Download",
+                        icon = {
+                            if (uiState.isBatchDownloading) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(20.dp),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.Download,
+                                    contentDescription = "Download selected",
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        },
+                        enabled = hasDownloadableFiles && !uiState.isBatchDownloading,
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        onClick = onBatchDownload,
+                        testTag = "batch_download_button",
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (!isReadOnly) {
+                        SelectionBarActionButton(
+                            label = "Move",
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.DriveFileMove,
+                                    contentDescription = "Move selected",
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            },
+                            enabled = hasSelection,
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            onClick = onBatchMove,
+                            testTag = "batch_move_button",
+                            modifier = Modifier.weight(1f)
+                        )
+                        SelectionBarActionButton(
+                            label = if (allSelectedStarred) "Unstar" else "Star",
+                            icon = {
+                                Icon(
+                                    imageVector = if (allSelectedStarred) Icons.Outlined.StarBorder else Icons.Filled.Star,
+                                    contentDescription = if (allSelectedStarred) "Unstar selected" else "Star selected",
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            },
+                            enabled = hasSelection,
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            onClick = onBatchStar,
+                            testTag = "batch_star_button",
+                            modifier = Modifier.weight(1f)
+                        )
+                        SelectionBarActionButton(
+                            label = "Delete",
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Filled.DeleteOutline,
+                                    contentDescription = "Move selected to trash",
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            },
+                            enabled = hasSelection,
+                            tint = MaterialTheme.colorScheme.error,
+                            onClick = onBatchTrash,
+                            testTag = "batch_delete_button",
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SelectionBarActionButton(
+    label: String,
+    icon: @Composable () -> Unit,
+    enabled: Boolean,
+    tint: androidx.compose.ui.graphics.Color,
+    onClick: () -> Unit,
+    testTag: String,
+    modifier: Modifier = Modifier
+) {
+    val contentColor = if (enabled) tint else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+    val interactionSource = androidx.compose.runtime.remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.91f else 1f,
+        animationSpec = DriveMotion.bouncySpring(),
+        label = "selection_action_press_scale"
+    )
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .minimumInteractiveComponentSize()
+            .heightIn(min = 56.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(
+                enabled = enabled,
+                interactionSource = interactionSource,
+                indication = androidx.compose.material3.ripple(bounded = true),
+                onClick = onClick
+            )
+            .padding(horizontal = 6.dp, vertical = 6.dp)
+            .testTag(testTag)
+    ) {
+        androidx.compose.runtime.CompositionLocalProvider(
+            androidx.compose.material3.LocalContentColor provides contentColor
+        ) {
+            icon()
+        }
+        Spacer(Modifier.height(3.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            color = contentColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+

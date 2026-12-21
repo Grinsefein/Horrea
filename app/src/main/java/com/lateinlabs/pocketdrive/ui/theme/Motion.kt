@@ -1,8 +1,13 @@
 package com.lateinlabs.pocketdrive.ui.theme
 
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.InfiniteRepeatableSpec
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.ui.unit.IntOffset
 
 /**
@@ -24,6 +29,11 @@ object DriveMotion {
         stiffness = 380f
     )
 
+    fun <T> bouncySpring(): FiniteAnimationSpec<T> = spring(
+        dampingRatio = 0.62f,
+        stiffness = 520f
+    )
+
     fun <T> effectsDefault(): FiniteAnimationSpec<T> = spring(
         dampingRatio = Spring.DampingRatioNoBouncy,
         stiffness = 1200f
@@ -33,4 +43,15 @@ object DriveMotion {
         dampingRatio = 0.8f,
         stiffness = 700f
     )
+
+    fun bouncyIntOffset(): FiniteAnimationSpec<IntOffset> = spring(
+        dampingRatio = 0.68f,
+        stiffness = 560f
+    )
+
+    fun pulseSpec(durationMs: Int = 950): InfiniteRepeatableSpec<Float> = infiniteRepeatable(
+        animation = tween(durationMillis = durationMs, easing = FastOutSlowInEasing),
+        repeatMode = RepeatMode.Reverse
+    )
 }
+

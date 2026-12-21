@@ -5,7 +5,7 @@ import { db } from '../db/database.ts';
 import { filesRepo } from '../repositories/files.repository.ts';
 import { upload } from '../middleware/upload.ts';
 import { getBaseUrl, sendCompressedJson } from '../utils/http.ts';
-import { getQuotaForUser } from '../services/storage.service.ts';
+import { getQuotaForUser, getStorageBreakdownForUser, getTrashStatusForUser } from '../services/storage.service.ts';
 import { streamFileWithRange } from '../services/stream.service.ts';
 import {
   batch,
@@ -19,6 +19,8 @@ import {
   patchFile,
   prepareDownload,
   purgeExpired,
+  restoreAllTrash,
+  restoreFile,
   restoreVersion,
   serializeFileRow,
   updateContent,
@@ -38,6 +40,10 @@ function sendResult(
 export function registerFilesRoutes(app: Express, requireAuth: RequestHandler): void {
   app.get('/api/quota', requireAuth, (req, res) => {
     res.json(getQuotaForUser(req.user!.id));
+  });
+
+  app.get('/api/storage/breakdown', requireAuth, (req, res) => {
+    res.json(getStorageBreakdownForUser(req.user!.id));
   });
 
   app.get('/api/users/me', requireAuth, (req, res) => {
@@ -219,6 +225,20 @@ export function registerFilesRoutes(app: Express, requireAuth: RequestHandler): 
       sendResult(res, await deleteFile(req.user!.id, String(req.params.id)));
     }),
   );
+
+  app.get('/api/trash/status', requireAuth, (req, res) => {
+    const rawDays = Number.parseInt(String(req.query?.days ?? ''), 10);
+    const days = Number.isFinite(rawDays) && rawDays > 0 ? Math.min(rawDays, 365) : undefined;
+    res.json(getTrashStatusForUser(req.user!.id, days));
+  });
+
+  app.post('/api/files/:id/restore', requireAuth, (req, res) => {
+    sendResult(res, restoreFile(req.user!.id, String(req.params.id), getBaseUrl(req)));
+  });
+
+  app.post('/api/trash/restore-all', requireAuth, (req, res) => {
+    sendResult(res, restoreAllTrash(req.user!.id));
+  });
 
   app.delete(
     '/api/trash',

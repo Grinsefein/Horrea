@@ -7,6 +7,7 @@ import com.lateinlabs.pocketdrive.data.local.AppDatabase
 import com.lateinlabs.pocketdrive.data.local.FileItemEntity
 import com.lateinlabs.pocketdrive.data.local.ServerPreferences
 import com.lateinlabs.pocketdrive.data.local.StorageMode
+import com.lateinlabs.pocketdrive.data.local.SyncNetworkPolicy
 import com.lateinlabs.pocketdrive.data.local.SyncOpStatus
 import com.lateinlabs.pocketdrive.data.local.SyncOpType
 import com.lateinlabs.pocketdrive.data.local.SyncStatus
@@ -59,6 +60,7 @@ class DriveSyncWorker(
 
         val db = AppDatabase.getInstance(applicationContext)
         val dao = db.driveDao()
+        val cacheDao = db.offlineCacheDao()
         val api = DriveApiClientFactory.create(config.serverUrl, config.authToken, applicationContext)
 
         // Recover any ops left in RUNNING state if the OS killed a previous worker
@@ -295,17 +297,38 @@ class DriveSyncWorker(
                         }
                     }
 
+                    var needsCacheRefresh = false
                     // Remove only synced items deleted remotely that do not have pending local ops
                     for ((localId, localItem) in localById) {
                         if (localId !in remoteIds && localId !in activePendingFileIds) {
                             dao.deleteById(localId)
+                            cacheDao.deleteByFileId(localId)
                             localItem.localCachePath?.let { path -> staleCacheFiles += File(path) }
                         }
                     }
                     dao.upsertAll(merged)
+                    for (item in merged) {
+                        if (!item.isFolder && !item.isTrashed && !item.isSpam) {
+                            val existing = localById[item.id]
+                            if (existing != null && item.remoteVersion > existing.remoteVersion && !existing.localCachePath.isNullOrBlank()) {
+                                cacheDao.markStaleIfVersionBehind(item.id, item.remoteVersion)
+                                needsCacheRefresh = true
+                            } else if (item.isOfflinePinned && item.localCachePath.isNullOrBlank()) {
+                                needsCacheRefresh = true
+                            }
+                        }
+                    }
+                    needsCacheRefresh
                 }
 
                 staleCacheFiles.forEach { file -> runCatching { file.delete() } }
+
+                if (cacheDao.getPendingForDownload().isNotEmpty()) {
+                    DriveSyncScheduler.enqueueOfflineCacheRefresh(
+                        context = applicationContext,
+                        wifiOnly = config.syncNetworkPolicy == SyncNetworkPolicy.WIFI_ONLY
+                    )
+                }
 
                 val quota = api.getQuota()
                 prefs.updateQuotaAndSync(quota.usedBytes, quota.totalBytes, System.currentTimeMillis())

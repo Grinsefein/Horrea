@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -94,6 +95,7 @@ data class ServerConfig(
     val backupFolderLabel: String = "",
     val lastAutoBackupAt: Long = 0L,
     val autoPurgeEnabled: Boolean = true,
+    val trashRetentionDays: Int = 30,
     val syncNetworkPolicy: SyncNetworkPolicy = SyncNetworkPolicy.WIFI_AND_MOBILE,
     val downloadQualityWifi: DownloadQuality = DownloadQuality.ORIGINAL,
     val downloadQualityMetered: DownloadQuality = DownloadQuality.MEDIUM,
@@ -134,6 +136,7 @@ class ServerPreferences(private val context: Context) {
         val LAST_AUTO_BACKUP_AT = longPreferencesKey("last_auto_backup_at")
         val BACKUP_MANIFEST_JSON = stringPreferencesKey("backup_manifest_json")
         val AUTO_PURGE_ENABLED = booleanPreferencesKey("auto_purge_enabled")
+        val TRASH_RETENTION_DAYS = intPreferencesKey("trash_retention_days")
         val SYNC_NETWORK_POLICY = stringPreferencesKey("sync_network_policy")
         val DOWNLOAD_QUALITY_WIFI = stringPreferencesKey("download_quality_wifi")
         val DOWNLOAD_QUALITY_METERED = stringPreferencesKey("download_quality_metered")
@@ -295,6 +298,11 @@ class ServerPreferences(private val context: Context) {
 
     suspend fun setAutoPurgeEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.AUTO_PURGE_ENABLED] = enabled }
+    }
+
+    suspend fun setTrashRetentionDays(days: Int) {
+        val safeDays = days.coerceIn(1, 365)
+        context.dataStore.edit { it[Keys.TRASH_RETENTION_DAYS] = safeDays }
     }
 
     suspend fun getBackupManifest(): Map<String, String> {
@@ -477,6 +485,7 @@ class ServerPreferences(private val context: Context) {
             backupFolderLabel = this[Keys.BACKUP_FOLDER_LABEL] ?: "",
             lastAutoBackupAt = this[Keys.LAST_AUTO_BACKUP_AT] ?: 0L,
             autoPurgeEnabled = this[Keys.AUTO_PURGE_ENABLED] ?: true,
+            trashRetentionDays = (this[Keys.TRASH_RETENTION_DAYS] ?: 30).coerceIn(1, 365),
             syncNetworkPolicy = networkPolicy,
             downloadQualityWifi = downloadQualityWifi,
             downloadQualityMetered = downloadQualityMetered,

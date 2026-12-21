@@ -65,3 +65,38 @@ export interface QuotaInfo {
   fileCount: number;
   folderCount: number;
 }
+
+export interface StorageCategoryItem {
+  key: 'images' | 'videos' | 'pdfs' | 'audio' | 'documents' | 'archives' | 'other';
+  label: string;
+  color: string;
+  bytes: number;
+  fileCount: number;
+  percent: number;
+}
+
+export interface StorageFileTypeItem {
+  key: string;
+  label: string;
+  category: StorageCategoryItem['key'];
+  color: string;
+  bytes: number;
+  fileCount: number;
+  percent: number;
+}
+
+export interface StorageBreakdownResponse {
+  usedBytes: number;
+  activeUsedBytes: number;
+  totalBytes: number;
+  freeBytes: number;
+  fileCount: number;
+  folderCount: number;
+  trashedBytes: number;
+  trashedCount: number;
+  spamBytes: number;
+  spamCount: number;
+  categories: StorageCategoryItem[];
+  byFileType: StorageFileTypeItem[];
+}
+

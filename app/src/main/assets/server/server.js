@@ -178,7 +178,12 @@ const stmts = {
   getChildrenIds: db.prepare('SELECT id FROM files WHERE parent_id = ? AND user_id = ?'),
   deleteFileByIdUser: db.prepare('DELETE FROM files WHERE id = ? AND user_id = ?'),
   getParentId: db.prepare('SELECT parent_id FROM files WHERE id = ? AND user_id = ?'),
-  updateUserDisplayName: db.prepare('UPDATE users SET display_name = ? WHERE id = ?')
+  updateUserDisplayName: db.prepare('UPDATE users SET display_name = ? WHERE id = ?'),
+  listFilesForBreakdown: db.prepare(`
+    SELECT name, mime_type, size_bytes, is_trashed, is_spam
+    FROM files
+    WHERE user_id = ? AND is_folder = 0
+  `)
 };
 
 // Per-upload-session async lock so concurrent chunks never interleave append + DB byte counter
@@ -252,6 +257,150 @@ function getQuotaForUser(userId) {
   };
   quotaCache.set(userId, { data, cachedAt: Date.now() });
   return data;
+}
+
+const STORAGE_CATEGORY_META = {
+  images: { label: 'Images', color: '#7e57c2' },
+  videos: { label: 'Videos', color: '#f9a825' },
+  pdfs: { label: 'PDF Documents', color: '#d93025' },
+  audio: { label: 'Audio', color: '#1e8e3e' },
+  documents: { label: 'Docs & Text', color: '#1a73e8' },
+  archives: { label: 'Archives', color: '#e8710a' },
+  other: { label: 'Other', color: '#5f6368' }
+};
+
+function classifyStorageCategory(name, mimeType) {
+  const mime = String(mimeType || '').toLowerCase();
+  const ext = path.extname(String(name || '')).toLowerCase();
+  if (mime.startsWith('image/') || ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.heic'].includes(ext)) {
+    return 'images';
+  }
+  if (mime.startsWith('video/') || ['.mp4', '.mov', '.mkv', '.webm', '.avi'].includes(ext)) {
+    return 'videos';
+  }
+  if (mime === 'application/pdf' || ext === '.pdf') {
+    return 'pdfs';
+  }
+  if (mime.startsWith('audio/') || ['.mp3', '.wav', '.flac', '.m4a', '.ogg', '.aac'].includes(ext)) {
+    return 'audio';
+  }
+  if (
+    mime.includes('zip') || mime.includes('tar') || mime.includes('gzip') || mime.includes('7z') || mime.includes('rar') ||
+    ['.zip', '.tar', '.gz', '.tgz', '.7z', '.rar'].includes(ext)
+  ) {
+    return 'archives';
+  }
+  if (
+    mime.startsWith('text/') || mime.includes('json') || mime.includes('xml') || mime.includes('document') ||
+    mime.includes('spreadsheet') || mime.includes('presentation') ||
+    ['.txt', '.md', '.doc', '.docx', '.xls', '.xlsx', '.csv', '.ppt', '.pptx', '.json', '.xml', '.html'].includes(ext)
+  ) {
+    return 'documents';
+  }
+  return 'other';
+}
+
+function getStorageBreakdownForUser(userId) {
+  const quota = getQuotaForUser(userId);
+  const rows = stmts.listFilesForBreakdown.all(userId);
+  const categoryTotals = new Map();
+  for (const key of Object.keys(STORAGE_CATEGORY_META)) {
+    categoryTotals.set(key, { bytes: 0, fileCount: 0 });
+  }
+  const typeTotals = new Map();
+  let activeUsedBytes = 0;
+  let trashedBytes = 0;
+  let trashedCount = 0;
+  let spamBytes = 0;
+  let spamCount = 0;
+
+  for (const row of rows) {
+    const size = Math.max(0, Number(row.size_bytes) || 0);
+    if (Number(row.is_trashed) === 1) {
+      trashedBytes += size;
+      trashedCount += 1;
+      continue;
+    }
+    if (Number(row.is_spam) === 1) {
+      spamBytes += size;
+      spamCount += 1;
+      continue;
+    }
+    activeUsedBytes += size;
+    const category = classifyStorageCategory(row.name, row.mime_type);
+    const catEntry = categoryTotals.get(category);
+    catEntry.bytes += size;
+    catEntry.fileCount += 1;
+
+    const rawExt = path.extname(String(row.name || '')).toLowerCase();
+    const typeKey = rawExt && rawExt.length <= 8 ? rawExt : 'no-ext';
+    const typeLabel = rawExt && rawExt.length <= 8 ? rawExt.toUpperCase() : 'NO EXT';
+    const prevType = typeTotals.get(typeKey);
+    if (prevType) {
+      prevType.bytes += size;
+      prevType.fileCount += 1;
+    } else {
+      typeTotals.set(typeKey, { label: typeLabel, category, bytes: size, fileCount: 1 });
+    }
+  }
+
+  const denominator = activeUsedBytes > 0 ? activeUsedBytes : 1;
+  const categories = Object.keys(STORAGE_CATEGORY_META)
+    .map((key) => {
+      const totals = categoryTotals.get(key);
+      return {
+        key,
+        label: STORAGE_CATEGORY_META[key].label,
+        color: STORAGE_CATEGORY_META[key].color,
+        bytes: totals.bytes,
+        fileCount: totals.fileCount,
+        percent: activeUsedBytes > 0 ? Number(((totals.bytes / denominator) * 100).toFixed(1)) : 0
+      };
+    })
+    .sort((a, b) => b.bytes - a.bytes || b.fileCount - a.fileCount);
+
+  const sortedTypes = Array.from(typeTotals.entries())
+    .map(([key, value]) => ({
+      key,
+      label: value.label,
+      category: value.category,
+      color: STORAGE_CATEGORY_META[value.category].color,
+      bytes: value.bytes,
+      fileCount: value.fileCount,
+      percent: activeUsedBytes > 0 ? Number(((value.bytes / denominator) * 100).toFixed(1)) : 0
+    }))
+    .sort((a, b) => b.bytes - a.bytes || b.fileCount - a.fileCount);
+
+  const byFileType = sortedTypes.slice(0, 8);
+  if (sortedTypes.length > 8) {
+    const rest = sortedTypes.slice(8);
+    const restBytes = rest.reduce((acc, item) => acc + item.bytes, 0);
+    const restCount = rest.reduce((acc, item) => acc + item.fileCount, 0);
+    byFileType.push({
+      key: 'other-types',
+      label: 'OTHER',
+      category: 'other',
+      color: STORAGE_CATEGORY_META.other.color,
+      bytes: restBytes,
+      fileCount: restCount,
+      percent: activeUsedBytes > 0 ? Number(((restBytes / denominator) * 100).toFixed(1)) : 0
+    });
+  }
+
+  return {
+    usedBytes: quota.usedBytes,
+    activeUsedBytes,
+    totalBytes: quota.totalBytes,
+    freeBytes: Math.max(0, quota.totalBytes - quota.usedBytes),
+    fileCount: quota.fileCount,
+    folderCount: quota.folderCount,
+    trashedBytes,
+    trashedCount,
+    spamBytes,
+    spamCount,
+    categories,
+    byFileType
+  };
 }
 
 function hashPassword(password) {
@@ -413,14 +562,42 @@ async function deleteFileTree(userId, fileId) {
     for (const child of children) {
       await deleteFileTree(userId, child.id);
     }
-  } else if (item.storage_key) {
+  } else {
+    if (item.storage_key) {
+      try {
+        const diskPath = await resolveUserStoragePath(userId, item.storage_key);
+        await fsp.unlink(diskPath).catch(() => {});
+      } catch {
+        // ignore missing file cleanup
+      }
+    }
+    const versions = db
+      .prepare('SELECT storage_key FROM file_versions WHERE file_id = ? AND user_id = ?')
+      .all(fileId, userId);
+    for (const ver of versions) {
+      if (!ver.storage_key) continue;
+      try {
+        const verPath = await resolveUserStoragePath(userId, ver.storage_key);
+        await fsp.unlink(verPath).catch(() => {});
+      } catch {
+        // ignore missing version snapshot cleanup
+      }
+    }
     try {
-      const diskPath = await resolveUserStoragePath(userId, item.storage_key);
-      await fsp.unlink(diskPath).catch(() => {});
+      const userVariantDir = path.join(VARIANT_CACHE_DIR, userId);
+      const cacheEntries = await fsp.readdir(userVariantDir);
+      const prefixUnderscore = `${fileId}_`;
+      const prefixDot = `${fileId}.`;
+      for (const entry of cacheEntries) {
+        if (entry.startsWith(prefixUnderscore) || entry.startsWith(prefixDot)) {
+          await fsp.unlink(path.join(userVariantDir, entry)).catch(() => {});
+        }
+      }
     } catch {
-      // ignore missing file cleanup
+      // variant cache dir may not exist yet
     }
   }
+  db.prepare('DELETE FROM file_versions WHERE file_id = ? AND user_id = ?').run(fileId, userId);
   stmts.deleteFileByIdUser.run(fileId, userId);
 }
 
@@ -461,7 +638,7 @@ function setFolderTreeTrashState(userId, itemId, trashed, now) {
     let nextParentId = item.parent_id;
     if (nextParentId) {
       const parent = stmts.getFileByIdUser.get(nextParentId, userId);
-      if (!parent || parent.is_trashed === 1) {
+      if (!parent || parent.is_trashed === 1 || parent.is_spam === 1) {
         nextParentId = null;
       }
     }
@@ -566,6 +743,593 @@ function sendCompressedJson(req, res, statusCode, payload) {
     res.send(json);
   }
 }
+
+// ============================================================
+// Built-in WebDAV endpoint for desktop OS network mounting
+// (/webdav/... — Finder, Windows Explorer, Linux davfs2/rclone).
+// Android uses PocketDrive's native REST + chunked delta-sync API.
+// ============================================================
+const WEBDAV_PREFIX = '/webdav';
+const WEBDAV_ALLOW = 'OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, MOVE, COPY, PROPFIND, PROPPATCH, LOCK, UNLOCK';
+const WEBDAV_MAX_ITEMS = 2000;
+const WEBDAV_LOCK_TTL_MS = 30 * 60 * 1000;
+const webdavLocks = new Map();
+
+const WEBDAV_MIME_BY_EXT = {
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.json': 'application/json',
+  '.xml': 'application/xml',
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.flac': 'audio/flac',
+  '.m4a': 'audio/mp4',
+  '.zip': 'application/zip',
+  '.gz': 'application/gzip',
+  '.tar': 'application/x-tar',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+};
+
+function webdavGuessMime(name, headerMime) {
+  const cleanHeader = String(headerMime || '').split(';')[0].trim().toLowerCase();
+  if (cleanHeader && cleanHeader !== 'application/octet-stream') return cleanHeader;
+  const ext = path.extname(String(name || '')).toLowerCase();
+  return WEBDAV_MIME_BY_EXT[ext] || 'application/octet-stream';
+}
+
+function webdavEscapeXml(value) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;');
+}
+
+function webdavEncodeHref(segments, isCollection) {
+  const encoded = segments.map((s) => encodeURIComponent(s)).join('/');
+  if (!encoded) return `${WEBDAV_PREFIX}/`;
+  return isCollection ? `${WEBDAV_PREFIX}/${encoded}/` : `${WEBDAV_PREFIX}/${encoded}`;
+}
+
+function webdavParsePath(rawPathname) {
+  const rel = rawPathname === WEBDAV_PREFIX ? '' : rawPathname.slice(WEBDAV_PREFIX.length);
+  const rawSegments = rel.split('/').filter((s) => s.length > 0);
+  const decoded = [];
+  for (const seg of rawSegments) {
+    let val;
+    try {
+      val = decodeURIComponent(seg);
+    } catch {
+      return null;
+    }
+    if (!val || val === '.' || val === '..' || val.includes('\0') || val.includes('/') || val.includes('\\')) {
+      return null;
+    }
+    decoded.push(val);
+  }
+  return decoded;
+}
+
+function webdavExtractDestPath(destHeader) {
+  const raw = String(destHeader || '').trim();
+  if (!raw) return null;
+  let pathname;
+  try {
+    pathname = raw.startsWith('http://') || raw.startsWith('https://')
+      ? new URL(raw).pathname
+      : raw.split('?')[0];
+  } catch {
+    return null;
+  }
+  if (pathname !== WEBDAV_PREFIX && !pathname.startsWith(`${WEBDAV_PREFIX}/`)) {
+    return null;
+  }
+  return webdavParsePath(pathname);
+}
+
+function webdavGetChildByName(userId, parentId, name) {
+  if (parentId === null) {
+    return db.prepare(
+      `SELECT * FROM files
+       WHERE user_id = ? AND parent_id IS NULL AND name = ? AND is_trashed = 0 AND is_spam = 0
+       ORDER BY is_folder DESC, updated_at DESC LIMIT 1`
+    ).get(userId, name);
+  }
+  return db.prepare(
+    `SELECT * FROM files
+     WHERE user_id = ? AND parent_id = ? AND name = ? AND is_trashed = 0 AND is_spam = 0
+     ORDER BY is_folder DESC, updated_at DESC LIMIT 1`
+  ).get(userId, parentId, name);
+}
+
+function webdavListChildren(userId, parentId) {
+  if (parentId === null) {
+    return db.prepare(
+      `SELECT * FROM files
+       WHERE user_id = ? AND parent_id IS NULL AND is_trashed = 0 AND is_spam = 0
+       ORDER BY is_folder DESC, name COLLATE NOCASE ASC`
+    ).all(userId);
+  }
+  return db.prepare(
+    `SELECT * FROM files
+     WHERE user_id = ? AND parent_id = ? AND is_trashed = 0 AND is_spam = 0
+     ORDER BY is_folder DESC, name COLLATE NOCASE ASC`
+  ).all(userId, parentId);
+}
+
+function webdavResolvePath(userId, segments) {
+  if (segments.length === 0) return { item: null, isRoot: true };
+  let parentId = null;
+  let current;
+  for (let i = 0; i < segments.length; i++) {
+    current = webdavGetChildByName(userId, parentId, segments[i]);
+    if (!current) return null;
+    if (i < segments.length - 1 && current.is_folder !== 1) return null;
+    parentId = current.id;
+  }
+  return { item: current, isRoot: false };
+}
+
+function webdavBuildPropXml(href, displayName, item) {
+  const isCollection = item === null || item.is_folder === 1;
+  const createdMs = Number(item?.created_at || Date.now());
+  const updatedMs = Number(item?.updated_at || Date.now());
+  const etag = item ? `W/"${item.id}-v${item.version}-${item.size_bytes}"` : `W/"root-${updatedMs}"`;
+  const sizeProps = isCollection
+    ? ''
+    : `<D:getcontentlength>${Math.max(0, Number(item?.size_bytes) || 0)}</D:getcontentlength>` +
+      `<D:getcontenttype>${webdavEscapeXml(item?.mime_type || 'application/octet-stream')}</D:getcontenttype>`;
+  return (
+    `<D:response>` +
+      `<D:href>${webdavEscapeXml(href)}</D:href>` +
+      `<D:propstat>` +
+        `<D:prop>` +
+          `<D:displayname>${webdavEscapeXml(displayName)}</D:displayname>` +
+          `<D:resourcetype>${isCollection ? '<D:collection/>' : ''}</D:resourcetype>` +
+          `<D:creationdate>${new Date(createdMs).toISOString()}</D:creationdate>` +
+          `<D:getlastmodified>${new Date(updatedMs).toUTCString()}</D:getlastmodified>` +
+          `<D:getetag>${webdavEscapeXml(etag)}</D:getetag>` +
+          sizeProps +
+          `<D:supportedlock>` +
+            `<D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry>` +
+          `</D:supportedlock>` +
+        `</D:prop>` +
+        `<D:status>HTTP/1.1 200 OK</D:status>` +
+      `</D:propstat>` +
+    `</D:response>`
+  );
+}
+
+function webdavAuthenticate(req) {
+  const authHeader = String(req.headers.authorization || '').trim();
+  if (!authHeader) return null;
+  if (authHeader.startsWith('Bearer ')) {
+    const session = verifySessionToken(authHeader.slice(7).trim());
+    if (!session) return null;
+    const row = stmts.getUserById.get(session.sub);
+    if (!row) return null;
+    return { id: row.id, username: row.username, role: row.role, quota_bytes: Number(row.quota_bytes) || DEFAULT_QUOTA_BYTES };
+  }
+  if (authHeader.startsWith('Basic ')) {
+    let decoded;
+    try {
+      decoded = Buffer.from(authHeader.slice(6).trim(), 'base64').toString('utf8');
+    } catch {
+      return null;
+    }
+    const colon = decoded.indexOf(':');
+    if (colon <= 0) return null;
+    const username = decoded.slice(0, colon).trim().toLowerCase();
+    const password = decoded.slice(colon + 1);
+    if (!username || !password) return null;
+    const row = stmts.getUserByUsername.get(username);
+    if (!row || !row.password_hash || !verifyPassword(password, row.password_hash)) return null;
+    return { id: row.id, username: row.username, role: row.role, quota_bytes: Number(row.quota_bytes) || DEFAULT_QUOTA_BYTES };
+  }
+  return null;
+}
+
+function webdavDrainStream(req) {
+  return new Promise((resolve) => {
+    if (req.readableEnded) return resolve();
+    req.resume();
+    req.on('end', resolve);
+    req.on('error', resolve);
+  });
+}
+
+function webdavMeasureTreeBytes(userId, item) {
+  if (item.is_folder !== 1) return Math.max(0, Number(item.size_bytes) || 0);
+  let total = 0;
+  for (const child of webdavListChildren(userId, item.id)) {
+    total += webdavMeasureTreeBytes(userId, child);
+  }
+  return total;
+}
+
+async function webdavCopyTree(userId, src, destParentId, destName, now) {
+  const newId = crypto.randomUUID();
+  if (src.is_folder === 1) {
+    db.prepare(
+      `INSERT INTO files (id, user_id, parent_id, name, is_folder, mime_type, size_bytes, storage_key, version, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 1, 'inode/directory', 0, NULL, 1, ?, ?)`
+    ).run(newId, userId, destParentId, destName, now, now);
+    for (const child of webdavListChildren(userId, src.id)) {
+      await webdavCopyTree(userId, child, newId, child.name, now);
+    }
+  } else {
+    let newStorageKey = null;
+    if (src.storage_key) {
+      const srcPath = await resolveUserStoragePath(userId, src.storage_key);
+      const ext = path.extname(destName).slice(0, 12).replace(/[^a-zA-Z0-9.]/g, '');
+      newStorageKey = `${newId}${ext}`;
+      const destPath = await resolveUserStoragePath(userId, newStorageKey);
+      await fsp.copyFile(srcPath, destPath);
+    }
+    db.prepare(
+      `INSERT INTO files (id, user_id, parent_id, name, is_folder, mime_type, size_bytes, storage_key, version, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 0, ?, ?, ?, 1, ?, ?)`
+    ).run(newId, userId, destParentId, destName, src.mime_type, src.size_bytes, newStorageKey, now, now);
+  }
+}
+
+async function handleWebDavRequest(req, res) {
+  res.setHeader('DAV', '1, 2');
+  res.setHeader('MS-Author-Via', 'DAV');
+  res.setHeader('X-PocketDrive-Protocol', 'webdav-desktop-mount');
+
+  const method = String(req.method || '').toUpperCase();
+  if (method === 'OPTIONS') {
+    res.setHeader('Allow', WEBDAV_ALLOW);
+    res.setHeader('Content-Length', '0');
+    res.status(200).end();
+    return;
+  }
+
+  const user = webdavAuthenticate(req);
+  if (!user) {
+    res.setHeader('WWW-Authenticate', 'Basic realm="PocketDrive WebDAV", charset="UTF-8"');
+    res.status(401).send('Authentication required for PocketDrive WebDAV mount.');
+    return;
+  }
+
+  const segments = webdavParsePath(req.path);
+  if (segments === null) {
+    res.status(400).send('Invalid WebDAV path.');
+    return;
+  }
+
+  const now = Date.now();
+  for (const [k, v] of webdavLocks.entries()) {
+    if (v.expiresAt < now) webdavLocks.delete(k);
+  }
+
+  if (method === 'PROPFIND') {
+    await webdavDrainStream(req);
+    const resolved = webdavResolvePath(user.id, segments);
+    if (!resolved) {
+      res.status(404).send('Not Found');
+      return;
+    }
+    const rawDepth = String(req.headers.depth ?? '1').trim().toLowerCase();
+    const depth = rawDepth === '0' ? 0 : rawDepth === 'infinity' ? 99 : 1;
+    const responses = [];
+    const appendTree = (item, segs, remainingDepth) => {
+      if (responses.length >= WEBDAV_MAX_ITEMS) return;
+      const isCol = item === null || item.is_folder === 1;
+      responses.push(webdavBuildPropXml(webdavEncodeHref(segs, isCol), item ? item.name : 'PocketDrive', item));
+      if (isCol && remainingDepth > 0) {
+        for (const child of webdavListChildren(user.id, item ? item.id : null)) {
+          if (responses.length >= WEBDAV_MAX_ITEMS) break;
+          appendTree(child, [...segs, child.name], remainingDepth - 1);
+        }
+      }
+    };
+    appendTree(resolved.item, segments, depth);
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.status(207).send(`<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">${responses.join('')}</D:multistatus>`);
+    return;
+  }
+
+  if (method === 'PROPPATCH') {
+    await webdavDrainStream(req);
+    const resolved = webdavResolvePath(user.id, segments);
+    if (!resolved) {
+      res.status(404).send('Not Found');
+      return;
+    }
+    const isCol = resolved.item === null || resolved.item.is_folder === 1;
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.status(207).send(
+      `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response>` +
+      `<D:href>${webdavEscapeXml(webdavEncodeHref(segments, isCol))}</D:href>` +
+      `<D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat>` +
+      `</D:response></D:multistatus>`
+    );
+    return;
+  }
+
+  if (method === 'GET' || method === 'HEAD') {
+    const resolved = webdavResolvePath(user.id, segments);
+    if (!resolved || !resolved.item) {
+      res.status(404).send('Not Found');
+      return;
+    }
+    if (resolved.item.is_folder === 1) {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.status(200).send('PocketDrive WebDAV collection. Use PROPFIND to list contents.');
+      return;
+    }
+    if (!resolved.item.storage_key) {
+      res.status(404).send('File content missing.');
+      return;
+    }
+    const diskPath = await resolveUserStoragePath(user.id, resolved.item.storage_key);
+    try {
+      await fsp.access(diskPath);
+    } catch {
+      res.status(404).send('File content missing.');
+      return;
+    }
+    if (method === 'HEAD') {
+      const stat = await fsp.stat(diskPath);
+      res.setHeader('ETag', `W/"${resolved.item.id}-v${resolved.item.version}-${stat.size}"`);
+      res.setHeader('Last-Modified', new Date(Number(resolved.item.updated_at || now)).toUTCString());
+      res.setHeader('Content-Type', resolved.item.mime_type || 'application/octet-stream');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.status(200).end();
+      return;
+    }
+    await streamFileWithRange(req, res, diskPath, resolved.item, false);
+    return;
+  }
+
+  if (method === 'MKCOL') {
+    await webdavDrainStream(req);
+    if (segments.length === 0) {
+      res.status(405).send('Root collection already exists.');
+      return;
+    }
+    const parentResolved = webdavResolvePath(user.id, segments.slice(0, -1));
+    if (!parentResolved || (parentResolved.item && parentResolved.item.is_folder !== 1)) {
+      res.status(409).send('Parent collection does not exist.');
+      return;
+    }
+    const folderName = sanitizeFileName(segments[segments.length - 1]);
+    const parentId = parentResolved.item ? parentResolved.item.id : null;
+    if (webdavGetChildByName(user.id, parentId, folderName)) {
+      res.status(405).send('Collection or file already exists.');
+      return;
+    }
+    db.prepare(
+      `INSERT INTO files (id, user_id, parent_id, name, is_folder, mime_type, size_bytes, storage_key, version, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 1, 'inode/directory', 0, NULL, 1, ?, ?)`
+    ).run(crypto.randomUUID(), user.id, parentId, folderName, now, now);
+    invalidateQuotaCache(user.id);
+    res.status(201).end();
+    return;
+  }
+
+  if (method === 'PUT') {
+    if (segments.length === 0) {
+      await webdavDrainStream(req);
+      res.status(405).send('Cannot overwrite root collection.');
+      return;
+    }
+    const parentResolved = webdavResolvePath(user.id, segments.slice(0, -1));
+    if (!parentResolved || (parentResolved.item && parentResolved.item.is_folder !== 1)) {
+      await webdavDrainStream(req);
+      res.status(409).send('Parent collection does not exist.');
+      return;
+    }
+    const parentId = parentResolved.item ? parentResolved.item.id : null;
+    const fileName = sanitizeFileName(segments[segments.length - 1]);
+    const existing = webdavGetChildByName(user.id, parentId, fileName);
+    if (existing && existing.is_folder === 1) {
+      await webdavDrainStream(req);
+      res.status(409).send('Target path is a collection.');
+      return;
+    }
+
+    const tempPath = path.join(TEMP_UPLOAD_DIR, `webdav_${crypto.randomUUID()}.part`);
+    let writtenBytes = 0;
+    try {
+      await new Promise((resolve, reject) => {
+        const ws = fs.createWriteStream(tempPath);
+        req.on('data', (chunk) => { writtenBytes += chunk.length; });
+        req.on('error', reject);
+        ws.on('error', reject);
+        ws.on('finish', resolve);
+        req.pipe(ws);
+      });
+    } catch {
+      await fsp.unlink(tempPath).catch(() => {});
+      res.status(500).send('Failed to write uploaded file.');
+      return;
+    }
+
+    const quota = getQuotaForUser(user.id);
+    const prevSize = existing ? Number(existing.size_bytes) || 0 : 0;
+    if (quota.usedBytes - prevSize + writtenBytes > quota.totalBytes) {
+      await fsp.unlink(tempPath).catch(() => {});
+      res.status(507).send('Insufficient storage quota.');
+      return;
+    }
+
+    const mimeType = webdavGuessMime(fileName, req.headers['content-type']);
+    const ext = path.extname(fileName).slice(0, 12).replace(/[^a-zA-Z0-9.]/g, '');
+
+    if (existing) {
+      await snapshotFileVersion(existing);
+      const storageKey = existing.storage_key || `${existing.id}${ext}`;
+      const destPath = await resolveUserStoragePath(user.id, storageKey);
+      await moveFileSafe(tempPath, destPath);
+      db.prepare(
+        `UPDATE files
+         SET storage_key = ?, mime_type = ?, size_bytes = ?, version = version + 1, updated_at = ?
+         WHERE id = ? AND user_id = ?`
+      ).run(storageKey, mimeType, writtenBytes, now, existing.id, user.id);
+      invalidateQuotaCache(user.id);
+      res.setHeader('ETag', `W/"${existing.id}-v${existing.version + 1}-${writtenBytes}"`);
+      res.status(204).end();
+      return;
+    }
+
+    const id = crypto.randomUUID();
+    const storageKey = `${id}${ext}`;
+    const destPath = await resolveUserStoragePath(user.id, storageKey);
+    await moveFileSafe(tempPath, destPath);
+    db.prepare(
+      `INSERT INTO files (id, user_id, parent_id, name, is_folder, mime_type, size_bytes, storage_key, version, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 0, ?, ?, ?, 1, ?, ?)`
+    ).run(id, user.id, parentId, fileName, mimeType, writtenBytes, storageKey, now, now);
+    invalidateQuotaCache(user.id);
+    res.setHeader('ETag', `W/"${id}-v1-${writtenBytes}"`);
+    res.status(201).end();
+    return;
+  }
+
+  if (method === 'DELETE') {
+    await webdavDrainStream(req);
+    if (segments.length === 0) {
+      res.status(403).send('Cannot delete root collection.');
+      return;
+    }
+    const resolved = webdavResolvePath(user.id, segments);
+    if (!resolved || !resolved.item) {
+      res.status(404).send('Not Found');
+      return;
+    }
+    setFolderTreeTrashState(user.id, resolved.item.id, true, now);
+    invalidateQuotaCache(user.id);
+    res.status(204).end();
+    return;
+  }
+
+  if (method === 'MOVE' || method === 'COPY') {
+    await webdavDrainStream(req);
+    if (segments.length === 0) {
+      res.status(403).send('Cannot move or copy root collection.');
+      return;
+    }
+    const srcResolved = webdavResolvePath(user.id, segments);
+    if (!srcResolved || !srcResolved.item) {
+      res.status(404).send('Source not found.');
+      return;
+    }
+    const destSegments = webdavExtractDestPath(req.headers.destination);
+    if (!destSegments || destSegments.length === 0) {
+      res.status(400).send('Invalid Destination header.');
+      return;
+    }
+    const destParentResolved = webdavResolvePath(user.id, destSegments.slice(0, -1));
+    if (!destParentResolved || (destParentResolved.item && destParentResolved.item.is_folder !== 1)) {
+      res.status(409).send('Destination parent collection does not exist.');
+      return;
+    }
+    const destParentId = destParentResolved.item ? destParentResolved.item.id : null;
+    const destName = sanitizeFileName(destSegments[destSegments.length - 1]);
+
+    if (
+      srcResolved.item.is_folder === 1 &&
+      destParentId &&
+      isDescendantFolder(user.id, destParentId, srcResolved.item.id)
+    ) {
+      res.status(403).send('Cannot move or copy a folder into itself.');
+      return;
+    }
+
+    const overwrite = String(req.headers.overwrite || 'T').trim().toUpperCase() !== 'F';
+    const existingDest = webdavGetChildByName(user.id, destParentId, destName);
+    if (existingDest && existingDest.id !== srcResolved.item.id) {
+      if (!overwrite) {
+        res.status(412).send('Destination already exists.');
+        return;
+      }
+      setFolderTreeTrashState(user.id, existingDest.id, true, now);
+    }
+
+    if (method === 'MOVE') {
+      db.prepare(
+        `UPDATE files SET parent_id = ?, name = ?, version = version + 1, updated_at = ?
+         WHERE id = ? AND user_id = ?`
+      ).run(destParentId, destName, now, srcResolved.item.id, user.id);
+      invalidateQuotaCache(user.id);
+      res.status(existingDest ? 204 : 201).end();
+      return;
+    }
+
+    const needed = webdavMeasureTreeBytes(user.id, srcResolved.item);
+    const quota = getQuotaForUser(user.id);
+    if (quota.usedBytes + needed > quota.totalBytes) {
+      res.status(507).send('Insufficient storage quota.');
+      return;
+    }
+    await webdavCopyTree(user.id, srcResolved.item, destParentId, destName, now);
+    invalidateQuotaCache(user.id);
+    res.status(existingDest ? 204 : 201).end();
+    return;
+  }
+
+  if (method === 'LOCK') {
+    await webdavDrainStream(req);
+    const lockToken = `opaquelocktoken:${crypto.randomUUID()}`;
+    webdavLocks.set(`${user.id}:${req.path}`, { token: lockToken, userId: user.id, path: req.path, expiresAt: now + WEBDAV_LOCK_TTL_MS });
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Lock-Token', `<${lockToken}>`);
+    res.status(200).send(
+      `<?xml version="1.0" encoding="utf-8"?><D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock>` +
+      `<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>0</D:depth>` +
+      `<D:owner><D:href>${webdavEscapeXml(user.username)}</D:href></D:owner>` +
+      `<D:timeout>Second-1800</D:timeout><D:locktoken><D:href>${webdavEscapeXml(lockToken)}</D:href></D:locktoken>` +
+      `</D:activelock></D:lockdiscovery></D:prop>`
+    );
+    return;
+  }
+
+  if (method === 'UNLOCK') {
+    await webdavDrainStream(req);
+    webdavLocks.delete(`${user.id}:${req.path}`);
+    res.status(204).end();
+    return;
+  }
+
+  res.setHeader('Allow', WEBDAV_ALLOW);
+  res.status(405).send('Method Not Allowed');
+}
+
+app.use((req, res, next) => {
+  if (req.path === WEBDAV_PREFIX || req.path.startsWith(`${WEBDAV_PREFIX}/`)) {
+    handleWebDavRequest(req, res).catch((err) => {
+      if (!res.headersSent) res.status(500).send(err?.message || 'WebDAV server error');
+      else res.destroy();
+    });
+    return;
+  }
+  next();
+});
 
 app.use(express.json({ limit: '10mb' }));
 app.use(express.text({ type: ['text/*', 'application/json', 'application/javascript'], limit: '10mb' }));
@@ -744,6 +1508,10 @@ app.post('/api/auth/pair-exchange', (req, res) => {
 
 app.get('/api/quota', requireAuth, (req, res) => {
   res.json(getQuotaForUser(req.user.id));
+});
+
+app.get('/api/storage/breakdown', requireAuth, (req, res) => {
+  res.json(getStorageBreakdownForUser(req.user.id));
 });
 
 app.get('/api/users/me', requireAuth, (req, res) => {
@@ -1508,20 +2276,100 @@ app.delete('/api/files/:id', requireAuth, async (req, res) => {
   res.json({ deleted: true, id: item.id });
 });
 
+function getTrashStatusForUser(userId, retentionDays = AUTO_PURGE_DAYS) {
+  const safeDays = Number.isFinite(retentionDays) && retentionDays > 0 ? retentionDays : AUTO_PURGE_DAYS;
+  const rows = db
+    .prepare('SELECT is_folder, size_bytes, trashed_at, updated_at FROM files WHERE user_id = ? AND is_trashed = 1')
+    .all(userId);
+  const now = Date.now();
+  const retentionMs = safeDays * 24 * 60 * 60 * 1000;
+  const warnWindowMs = 3 * 24 * 60 * 60 * 1000;
+  let totalBytes = 0;
+  let oldestTrashedAt = null;
+  let expiringSoonCount = 0;
+  for (const row of rows) {
+    if (row.is_folder !== 1) totalBytes += Number(row.size_bytes || 0);
+    const ts = Number(row.trashed_at ?? row.updated_at ?? now);
+    if (oldestTrashedAt === null || ts < oldestTrashedAt) oldestTrashedAt = ts;
+    if (now - ts >= Math.max(0, retentionMs - warnWindowMs)) expiringSoonCount++;
+  }
+  return {
+    count: rows.length,
+    totalBytes,
+    retentionDays: safeDays,
+    oldestTrashedAt,
+    expiringSoonCount,
+    nextPurgeAt: oldestTrashedAt !== null ? oldestTrashedAt + retentionMs : null,
+  };
+}
+
+app.get('/api/trash/status', requireAuth, (req, res) => {
+  const rawDays = Number.parseInt(String(req.query?.days ?? ''), 10);
+  const days = Number.isFinite(rawDays) && rawDays > 0 ? Math.min(rawDays, 365) : undefined;
+  res.json(getTrashStatusForUser(req.user.id, days));
+});
+
+app.post('/api/files/:id/restore', requireAuth, (req, res) => {
+  const item = stmts.getFileByIdUser.get(req.params.id, req.user.id);
+  if (!item) return res.status(404).json({ error: 'Item not found.' });
+  let restoredToRoot = false;
+  if (item.parent_id) {
+    const parent = stmts.getFileByIdUser.get(item.parent_id, req.user.id);
+    if (!parent || parent.is_trashed === 1 || parent.is_spam === 1) {
+      restoredToRoot = true;
+    }
+  }
+  setFolderTreeTrashState(req.user.id, item.id, false, Date.now());
+  const updated = stmts.getFileByIdUser.get(item.id, req.user.id);
+  res.json({
+    item: updated ? serializeFileRow(updated, getBaseUrl(req)) : null,
+    restoredToRoot,
+  });
+});
+
+app.post('/api/trash/restore-all', requireAuth, (req, res) => {
+  const trashed = db
+    .prepare('SELECT id, parent_id FROM files WHERE user_id = ? AND is_trashed = 1')
+    .all(req.user.id);
+  if (trashed.length === 0) return res.json({ restored: 0, restoredToRootCount: 0 });
+  const trashedIds = new Set(trashed.map((r) => r.id));
+  const roots = trashed.filter((r) => !r.parent_id || !trashedIds.has(r.parent_id));
+  const now = Date.now();
+  let restoredToRootCount = 0;
+  for (const root of roots) {
+    if (root.parent_id) {
+      const parent = stmts.getFileByIdUser.get(root.parent_id, req.user.id);
+      if (!parent || parent.is_trashed === 1 || parent.is_spam === 1) restoredToRootCount++;
+    }
+    setFolderTreeTrashState(req.user.id, root.id, false, now);
+  }
+  res.json({ restored: trashed.length, restoredToRootCount });
+});
+
 app.delete('/api/trash', requireAuth, async (req, res) => {
   const trashed = db.prepare('SELECT id FROM files WHERE user_id = ? AND is_trashed = 1').all(req.user.id);
   let emptied = 0;
+  let freedBytes = 0;
   for (const row of trashed) {
-    if (stmts.getFileByIdUser.get(row.id, req.user.id)) {
+    const existing = stmts.getFileByIdUser.get(row.id, req.user.id);
+    if (existing) {
+      if (existing.is_folder === 1) {
+        for (const sid of collectSubtreeIds(req.user.id, row.id)) {
+          const sub = stmts.getFileByIdUser.get(sid, req.user.id);
+          if (sub && sub.is_folder !== 1) freedBytes += Number(sub.size_bytes || 0);
+        }
+      } else {
+        freedBytes += Number(existing.size_bytes || 0);
+      }
       await deleteFileTree(req.user.id, row.id);
       emptied++;
     }
   }
   invalidateQuotaCache(req.user.id);
-  res.json({ emptied });
+  res.json({ emptied, freedBytes });
 });
 
-async function purgeExpiredTrashAndSpam(maxAgeDays = AUTO_PURGE_DAYS, userId = null) {
+async function purgeExpiredTrashAndSpamDetailed(maxAgeDays = AUTO_PURGE_DAYS, userId = null) {
   const cutoff = Date.now() - Math.max(1, maxAgeDays) * 24 * 60 * 60 * 1000;
   const rows = userId
     ? db.prepare(`
@@ -1535,20 +2383,36 @@ async function purgeExpiredTrashAndSpam(maxAgeDays = AUTO_PURGE_DAYS, userId = n
            OR (is_spam = 1 AND spam_at IS NOT NULL AND spam_at < ?)
       `).all(cutoff, cutoff);
   let purged = 0;
+  let freedBytes = 0;
   for (const row of rows) {
-    if (stmts.getFileByIdUser.get(row.id, row.user_id)) {
+    const existing = stmts.getFileByIdUser.get(row.id, row.user_id);
+    if (existing) {
+      if (existing.is_folder === 1) {
+        for (const sid of collectSubtreeIds(row.user_id, row.id)) {
+          const sub = stmts.getFileByIdUser.get(sid, row.user_id);
+          if (sub && sub.is_folder !== 1) freedBytes += Number(sub.size_bytes || 0);
+        }
+      } else {
+        freedBytes += Number(existing.size_bytes || 0);
+      }
       await deleteFileTree(row.user_id, row.id);
       invalidateQuotaCache(row.user_id);
       purged++;
     }
   }
-  return purged;
+  return { purged, freedBytes };
+}
+
+async function purgeExpiredTrashAndSpam(maxAgeDays = AUTO_PURGE_DAYS, userId = null) {
+  const result = await purgeExpiredTrashAndSpamDetailed(maxAgeDays, userId);
+  return result.purged;
 }
 
 app.delete('/api/trash/expired', requireAuth, async (req, res) => {
   const days = Number.parseInt(String(req.query?.days || AUTO_PURGE_DAYS), 10);
-  const purged = await purgeExpiredTrashAndSpam(Number.isFinite(days) && days > 0 ? days : AUTO_PURGE_DAYS, req.user.id);
-  res.json({ purged });
+  const retentionDays = Number.isFinite(days) && days > 0 ? days : AUTO_PURGE_DAYS;
+  const result = await purgeExpiredTrashAndSpamDetailed(retentionDays, req.user.id);
+  res.json({ purged: result.purged, freedBytes: result.freedBytes, retentionDays });
 });
 
 app.delete('/api/spam', requireAuth, async (req, res) => {
@@ -1933,7 +2797,7 @@ app.get('/s/:token', (req, res) => {
 </html>`);
 });
 
-// Self-Hosted Web Pairing Dashboard
+// Self-Hosted Web Dashboard & QR Pairing (with Recharts Storage Breakdown)
 app.get('/', (_req, res) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(`<!doctype html>
@@ -1943,60 +2807,311 @@ app.get('/', (_req, res) => {
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>PocketDrive Self-Hosted Server</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #f0f4f9; color: #1f1f1f; margin: 0; padding: 24px; display: flex; justify-content: center; }
-    .shell { max-width: 520px; width: 100%; background: #fff; border-radius: 24px; padding: 28px; box-shadow: 0 8px 32px rgba(11,87,208,0.08); }
-    h1 { margin: 0 0 6px; font-size: 22px; color: #0b57d0; }
-    p { color: #444746; font-size: 14px; line-height: 1.5; }
+    :root {
+      --bg: #f0f4f9;
+      --surface: #ffffff;
+      --surface-alt: #f8fafd;
+      --border: #dfe3e8;
+      --text: #1f1f1f;
+      --muted: #5f6368;
+      --primary: #0b57d0;
+      --primary-soft: #e8f0fe;
+      --danger: #b3261e;
+      --radius: 22px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top left, #e8f0fe 0%, var(--bg) 42%, #eef2f7 100%);
+      color: var(--text); margin: 0; min-height: 100vh; padding: 24px 16px 40px;
+      display: flex; justify-content: center; align-items: flex-start;
+    }
+    .auth-shell {
+      max-width: 480px; width: 100%; margin-top: 40px; background: var(--surface);
+      border-radius: 26px; padding: 30px; box-shadow: 0 14px 40px rgba(11,87,208,0.09);
+      border: 1px solid rgba(11,87,208,0.08);
+    }
+    .dash-shell { max-width: 1120px; width: 100%; display: flex; flex-direction: column; gap: 20px; }
+    .topbar {
+      background: var(--surface); border-radius: var(--radius); padding: 18px 22px;
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+      box-shadow: 0 6px 24px rgba(15,23,42,0.05); border: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-dot {
+      width: 38px; height: 38px; border-radius: 12px;
+      background: linear-gradient(135deg, #0b57d0, #4285f4); color: #fff;
+      font-weight: 800; font-size: 16px; display: grid; place-items: center;
+    }
+    h1 { margin: 0; font-size: 20px; color: var(--primary); }
+    h2 { margin: 0; font-size: 16px; font-weight: 700; }
+    p { color: var(--muted); font-size: 14px; line-height: 1.5; margin: 6px 0 0; }
+    .subtitle { font-size: 13px; color: var(--muted); margin-top: 2px; }
+    .grid { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(300px, 1fr); gap: 20px; align-items: start; }
+    @media (max-width: 880px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--surface); border-radius: var(--radius); padding: 22px;
+      border: 1px solid var(--border); box-shadow: 0 8px 28px rgba(15,23,42,0.045);
+    }
     label { display: block; font-size: 13px; font-weight: 600; margin-top: 14px; }
-    input { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid #c4c7c5; border-radius: 12px; margin-top: 6px; font-size: 14px; }
-    button { margin-top: 16px; background: #0b57d0; color: #fff; border: 0; border-radius: 999px; padding: 11px 20px; font-weight: 600; cursor: pointer; }
-    button.secondary { background: #e9eef6; color: #001d35; margin-left: 8px; }
-    .qr-box { margin-top: 20px; padding: 18px; border-radius: 16px; background: #f8fafd; border: 1px solid #e1e3e1; text-align: center; }
-    .hidden { display: none; }
-    .msg { margin-top: 12px; font-size: 13px; color: #b3261e; }
+    input { width: 100%; padding: 10px 12px; border: 1px solid #c4c7c5; border-radius: 12px; margin-top: 6px; font-size: 14px; outline: none; }
+    button { background: var(--primary); color: #fff; border: 0; border-radius: 999px; padding: 10px 18px; font-size: 13px; font-weight: 600; cursor: pointer; }
+    button.secondary { background: #e9eef6; color: #001d35; }
+    button.chip { padding: 6px 12px; font-size: 12px; background: var(--surface-alt); color: var(--muted); border: 1px solid var(--border); }
+    button.chip.active { background: var(--primary-soft); color: var(--primary); border-color: rgba(11,87,208,0.3); }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .auth-actions { margin-top: 18px; display: flex; flex-wrap: wrap; gap: 8px; }
+    .qr-box { margin-top: 14px; padding: 18px; border-radius: 16px; background: var(--surface-alt); border: 1px solid var(--border); text-align: center; }
+    .qr-box img { border-radius: 12px; background: #fff; padding: 8px; border: 1px solid var(--border); }
+    .hidden { display: none !important; }
+    .msg { margin-top: 12px; font-size: 13px; color: var(--danger); }
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 16px 0; }
+    @media (max-width: 560px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .kpi { background: var(--surface-alt); border: 1px solid var(--border); border-radius: 14px; padding: 12px; }
+    .kpi-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; }
+    .kpi-val { font-size: 18px; font-weight: 700; margin-top: 4px; }
+    .quota-track { width: 100%; height: 10px; border-radius: 999px; background: #e8edf4; overflow: hidden; margin: 6px 0 18px; }
+    .quota-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #0b57d0, #4285f4); transition: width 0.45s cubic-bezier(0.22,1,0.36,1); }
+    .charts-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .charts-row.single { grid-template-columns: 1fr; }
+    @media (max-width: 680px) { .charts-row { grid-template-columns: 1fr; } }
+    .chart-panel { background: var(--surface-alt); border: 1px solid var(--border); border-radius: 16px; padding: 14px; min-height: 290px; display: flex; flex-direction: column; }
+    .chart-title { font-size: 13px; font-weight: 700; margin-bottom: 6px; }
+    .legend-list { margin-top: 14px; display: flex; flex-direction: column; gap: 6px; }
+    .legend-row { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; border-radius: 12px; border: 1px solid transparent; cursor: pointer; font-size: 13px; }
+    .legend-row:hover { background: #f3f6fb; }
+    .legend-row.selected { background: var(--primary-soft); border-color: rgba(11,87,208,0.28); }
+    .legend-left { display: flex; align-items: center; gap: 10px; }
+    .swatch { width: 10px; height: 10px; border-radius: 999px; display: inline-block; }
+    .mono { font-variant-numeric: tabular-nums; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .pill-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+    .pill { font-size: 12px; color: var(--muted); background: var(--surface-alt); border: 1px solid var(--border); border-radius: 999px; padding: 5px 12px; }
+    .fallback-bar-wrap { margin-top: 8px; display: flex; flex-direction: column; gap: 10px; }
+    .fallback-bar-track { height: 8px; border-radius: 999px; background: #e8edf4; overflow: hidden; margin-top: 4px; }
+    .fallback-bar-fill { height: 100%; border-radius: 999px; }
+    .empty-chart { flex: 1; display: grid; place-items: center; text-align: center; color: var(--muted); font-size: 13px; padding: 24px; }
   </style>
 </head>
 <body>
-  <div class="shell">
+  <div id="authSection" class="auth-shell">
     <h1>PocketDrive Server</h1>
-    <p>Sign in or claim your admin account to generate a QR quick-connect code for the PocketDrive Android app.</p>
-
-    <div id="authSection">
-      <label>Username</label>
-      <input id="username" placeholder="alex" autocomplete="username" />
-      <label>Password</label>
-      <input id="password" type="password" placeholder="At least 6 characters" autocomplete="current-password" />
-      <div id="passcodeWrap" class="hidden">
-        <label>Admin Setup Passcode (from server env)</label>
-        <input id="adminPasscode" type="password" placeholder="ADMIN_PASSCODE" />
-      </div>
-      <div>
-        <button id="loginBtn">Sign In</button>
-        <button id="registerBtn" class="secondary">Create / Claim Account</button>
-      </div>
-      <div id="authMsg" class="msg"></div>
+    <p>Sign in or claim your admin account to view your Recharts storage breakdown and generate a QR quick-connect code for Android.</p>
+    <label>Username</label>
+    <input id="username" placeholder="alex" autocomplete="username" />
+    <label>Password</label>
+    <input id="password" type="password" placeholder="At least 6 characters" autocomplete="current-password" />
+    <div id="passcodeWrap" class="hidden">
+      <label>Admin Setup Passcode (from server env)</label>
+      <input id="adminPasscode" type="password" placeholder="ADMIN_PASSCODE" />
     </div>
+    <div class="auth-actions">
+      <button id="loginBtn">Sign In</button>
+      <button id="registerBtn" class="secondary">Create / Claim Account</button>
+    </div>
+    <div id="authMsg" class="msg"></div>
+  </div>
 
-    <div id="pairSection" class="qr-box hidden">
-      <strong id="welcomeText"></strong>
-      <p>Open PocketDrive on Android &rarr; Scan Server QR</p>
-      <img id="qrImg" alt="Server QR Pairing Code" width="240" height="240" />
-      <div>
-        <button id="refreshQrBtn">Refresh QR Code</button>
+  <div id="dashboardSection" class="dash-shell hidden">
+    <div class="topbar">
+      <div class="brand">
+        <div class="brand-dot">PD</div>
+        <div>
+          <h1>PocketDrive Server Dashboard</h1>
+          <div id="welcomeText" class="subtitle">Signed in</div>
+        </div>
+      </div>
+      <div class="actions">
+        <button id="refreshAllBtn" class="secondary">Refresh Stats</button>
         <button id="logoutBtn" class="secondary">Sign Out</button>
       </div>
     </div>
+    <div class="grid">
+      <div class="card">
+        <div style="display:flex;flex-wrap:wrap;gap:10px;justify-content:space-between;align-items:center;">
+          <div>
+            <h2>Storage Breakdown</h2>
+            <p class="subtitle">Live usage by category and file type powered by Recharts</p>
+          </div>
+          <div id="chartMountControls" class="actions"></div>
+        </div>
+        <div id="storageChartRoot"><p class="subtitle" style="margin-top:16px;">Loading storage analytics&hellip;</p></div>
+      </div>
+      <div class="card">
+        <h2>Android Quick-Connect</h2>
+        <p class="subtitle">Open PocketDrive on Android &rarr; Scan Server QR to pair instantly.</p>
+        <div class="qr-box">
+          <img id="qrImg" alt="Server QR Pairing Code" width="220" height="220" />
+          <div style="margin-top:14px;"><button id="refreshQrBtn">Refresh QR Code</button></div>
+        </div>
+        <div style="margin-top:18px;padding-top:16px;border-top:1px solid var(--border);">
+          <h2>Desktop WebDAV Mount</h2>
+          <p class="subtitle">Mount as a network drive in Finder, Windows Explorer, or Linux davfs2 using your PocketDrive username &amp; password.</p>
+          <div id="webdavUrlBox" class="mono" style="margin-top:10px;padding:10px 12px;border-radius:12px;background:var(--surface-alt);border:1px solid var(--border);word-break:break-all;">/webdav</div>
+          <p class="subtitle" style="margin-top:8px;font-size:12px;">PocketDrive Android uses the faster native chunked delta-sync REST API &mdash; not WebDAV.</p>
+        </div>
+      </div>
+    </div>
   </div>
+
+  <script crossorigin src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/prop-types@15.8.1/prop-types.min.js"></script>
+  <script crossorigin src="https://unpkg.com/recharts@2.12.7/umd/Recharts.js"></script>
   <script>
     let sessionToken = null;
+    let breakdownRoot = null;
     const authSection = document.getElementById('authSection');
-    const pairSection = document.getElementById('pairSection');
+    const dashboardSection = document.getElementById('dashboardSection');
     const passcodeWrap = document.getElementById('passcodeWrap');
     const authMsg = document.getElementById('authMsg');
+    const webdavUrlBox = document.getElementById('webdavUrlBox');
+    if (webdavUrlBox) webdavUrlBox.textContent = window.location.origin + '/webdav';
+
+    function formatBytes(bytes) {
+      const val = Math.max(0, Number(bytes) || 0);
+      if (val < 1024) return val + ' B';
+      if (val < 1024 * 1024) return (val / 1024).toFixed(1) + ' KB';
+      if (val < 1024 * 1024 * 1024) return (val / (1024 * 1024)).toFixed(1) + ' MB';
+      return (val / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+    }
 
     fetch('/api/auth/status').then(r => r.json()).then(st => {
       if (st.passcodeConfigured) passcodeWrap.classList.remove('hidden');
-    });
+    }).catch(() => {});
+
+    function renderFallbackBreakdown(container, data) {
+      const cats = Array.isArray(data.categories) ? data.categories : [];
+      const usedPct = data.totalBytes > 0 ? Math.min(100, (data.usedBytes / data.totalBytes) * 100) : 0;
+      container.innerHTML =
+        '<div class="kpi-grid">' +
+          '<div class="kpi"><div class="kpi-label">Used</div><div class="kpi-val">' + formatBytes(data.usedBytes) + '</div></div>' +
+          '<div class="kpi"><div class="kpi-label">Free</div><div class="kpi-val">' + formatBytes(data.freeBytes) + '</div></div>' +
+          '<div class="kpi"><div class="kpi-label">Files</div><div class="kpi-val">' + (data.fileCount || 0) + '</div></div>' +
+          '<div class="kpi"><div class="kpi-label">Folders</div><div class="kpi-val">' + (data.folderCount || 0) + '</div></div>' +
+        '</div>' +
+        '<div class="quota-track"><div class="quota-fill" style="width:' + usedPct.toFixed(1) + '%"></div></div>' +
+        '<div class="fallback-bar-wrap">' +
+          cats.map(c =>
+            '<div><div style="display:flex;justify-content:space-between;font-size:13px;">' +
+            '<span><span class="swatch" style="margin-right:8px;background:' + c.color + '"></span>' + c.label + ' (' + c.fileCount + ')</span>' +
+            '<span class="mono">' + formatBytes(c.bytes) + ' &middot; ' + c.percent + '%</span></div>' +
+            '<div class="fallback-bar-track"><div class="fallback-bar-fill" style="width:' + Math.max(0, Math.min(100, c.percent)) + '%;background:' + c.color + '"></div></div></div>'
+          ).join('') +
+        '</div>';
+    }
+
+    function StorageDashboardApp({ data }) {
+      const h = React.createElement;
+      const [mode, setMode] = React.useState('both');
+      const [selectedCategory, setSelectedCategory] = React.useState(null);
+      const R = window.Recharts;
+      const categories = Array.isArray(data.categories) ? data.categories : [];
+      const nonZeroCats = categories.filter(c => c.bytes > 0);
+      const fileTypes = Array.isArray(data.byFileType) ? data.byFileType.filter(t => t.bytes > 0) : [];
+      const usedPct = data.totalBytes > 0 ? Math.min(100, (data.usedBytes / data.totalBytes) * 100) : 0;
+      const activeCategoryObj = selectedCategory ? categories.find(c => c.key === selectedCategory) : null;
+      const filteredTypes = selectedCategory ? fileTypes.filter(t => t.category === selectedCategory) : fileTypes;
+      const controlsMount = document.getElementById('chartMountControls');
+      const modeButtons = [['both', 'Overview'], ['category', 'By Category'], ['type', 'By File Type']].map(([key, label]) =>
+        h('button', { key, className: 'chip' + (mode === key ? ' active' : ''), onClick: () => setMode(key) }, label)
+      );
+      const controlsPortal = controlsMount && window.ReactDOM.createPortal ? ReactDOM.createPortal(modeButtons, controlsMount) : null;
+      const tip = ({ active, payload }) => {
+        if (!active || !payload || !payload.length) return null;
+        const item = payload[0].payload;
+        return h('div', { style: { background: '#fff', border: '1px solid #dfe3e8', borderRadius: 12, padding: '8px 12px', fontSize: 12 } },
+          h('div', { style: { fontWeight: 700 } }, item.label),
+          h('div', { className: 'mono' }, formatBytes(item.bytes) + ' (' + item.percent + '%)'),
+          h('div', { style: { color: '#5f6368' } }, item.fileCount + (item.fileCount === 1 ? ' file' : ' files'))
+        );
+      };
+      const donutPanel = h('div', { className: 'chart-panel', key: 'donut' },
+        h('div', { className: 'chart-title' }, activeCategoryObj ? ('Category · ' + activeCategoryObj.label) : 'Used space by category'),
+        nonZeroCats.length === 0
+          ? h('div', { className: 'empty-chart' }, 'No active files yet — upload from PocketDrive Android to see live charts.')
+          : h('div', { style: { width: '100%', height: 240 } },
+              h(R.ResponsiveContainer, { width: '100%', height: '100%' },
+                h(R.PieChart, null,
+                  h(R.Pie, {
+                    data: nonZeroCats, dataKey: 'bytes', nameKey: 'label', cx: '50%', cy: '50%',
+                    innerRadius: 58, outerRadius: 90, paddingAngle: 2, stroke: '#fff', strokeWidth: 2,
+                    onClick: (entry) => setSelectedCategory(prev => prev === entry.key ? null : entry.key)
+                  }, nonZeroCats.map(entry => h(R.Cell, { key: entry.key, fill: entry.color, fillOpacity: !selectedCategory || selectedCategory === entry.key ? 1 : 0.28 }))),
+                  h(R.Tooltip, { content: tip })
+                )
+              )
+            )
+      );
+      const barPanel = h('div', { className: 'chart-panel', key: 'bar' },
+        h('div', { className: 'chart-title' }, activeCategoryObj ? ('File types in ' + activeCategoryObj.label) : 'Top file types by space'),
+        filteredTypes.length === 0
+          ? h('div', { className: 'empty-chart' }, 'No files in this selection yet.')
+          : h('div', { style: { width: '100%', height: 240 } },
+              h(R.ResponsiveContainer, { width: '100%', height: '100%' },
+                h(R.BarChart, { data: filteredTypes, margin: { top: 8, right: 8, left: 0, bottom: 8 } },
+                  h(R.CartesianGrid, { strokeDasharray: '3 3', stroke: '#e5e9f0', vertical: false }),
+                  h(R.XAxis, { dataKey: 'label', tick: { fontSize: 11, fill: '#5f6368' }, axisLine: false, tickLine: false }),
+                  h(R.YAxis, { tickFormatter: formatBytes, tick: { fontSize: 11, fill: '#5f6368' }, axisLine: false, tickLine: false, width: 64 }),
+                  h(R.Tooltip, { content: tip, cursor: { fill: 'rgba(11,87,208,0.06)' } }),
+                  h(R.Bar, { dataKey: 'bytes', radius: [8, 8, 0, 0], maxBarSize: 42 },
+                    filteredTypes.map(entry => h(R.Cell, { key: entry.key, fill: entry.color }))
+                  )
+                )
+              )
+            )
+      );
+      const panels = mode === 'category' ? [donutPanel] : mode === 'type' ? [barPanel] : [donutPanel, barPanel];
+      return h(React.Fragment, null,
+        controlsPortal,
+        h('div', { className: 'kpi-grid' },
+          h('div', { className: 'kpi' }, h('div', { className: 'kpi-label' }, 'Used Space'), h('div', { className: 'kpi-val' }, formatBytes(data.usedBytes))),
+          h('div', { className: 'kpi' }, h('div', { className: 'kpi-label' }, 'Available'), h('div', { className: 'kpi-val' }, formatBytes(data.freeBytes))),
+          h('div', { className: 'kpi' }, h('div', { className: 'kpi-label' }, 'Active Files'), h('div', { className: 'kpi-val' }, String(data.fileCount || 0))),
+          h('div', { className: 'kpi' }, h('div', { className: 'kpi-label' }, 'Quota Used'), h('div', { className: 'kpi-val' }, usedPct.toFixed(1) + '%'))
+        ),
+        h('div', { className: 'quota-track' }, h('div', { className: 'quota-fill', style: { width: usedPct.toFixed(1) + '%' } })),
+        h('div', { className: 'charts-row' + (mode !== 'both' ? ' single' : '') }, panels),
+        h('div', { className: 'legend-list' }, categories.map(cat =>
+          h('div', {
+            key: cat.key,
+            className: 'legend-row' + (selectedCategory === cat.key ? ' selected' : ''),
+            onClick: () => setSelectedCategory(prev => prev === cat.key ? null : cat.key)
+          },
+            h('div', { className: 'legend-left' },
+              h('span', { className: 'swatch', style: { background: cat.color } }),
+              h('strong', { style: { fontWeight: 600 } }, cat.label),
+              h('span', { style: { color: '#5f6368', fontSize: 12 } }, cat.fileCount + (cat.fileCount === 1 ? ' file' : ' files'))
+            ),
+            h('div', { className: 'mono' }, formatBytes(cat.bytes) + ' · ' + cat.percent + '%')
+          )
+        )),
+        h('div', { className: 'pill-row' },
+          h('span', { className: 'pill' }, 'Folders: ' + (data.folderCount || 0)),
+          h('span', { className: 'pill' }, 'Trash: ' + formatBytes(data.trashedBytes || 0) + ' (' + (data.trashedCount || 0) + ')'),
+          h('span', { className: 'pill' }, 'Spam: ' + formatBytes(data.spamBytes || 0) + ' (' + (data.spamCount || 0) + ')'),
+          h('span', { className: 'pill' }, 'Total Quota: ' + formatBytes(data.totalBytes || 0))
+        )
+      );
+    }
+
+    async function loadStorageBreakdown() {
+      const container = document.getElementById('storageChartRoot');
+      if (!sessionToken) return;
+      try {
+        const res = await fetch('/api/storage/breakdown', { headers: { 'Authorization': 'Bearer ' + sessionToken } });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        if (window.React && window.ReactDOM && window.Recharts) {
+          if (!breakdownRoot && window.ReactDOM.createRoot) breakdownRoot = window.ReactDOM.createRoot(container);
+          if (breakdownRoot) breakdownRoot.render(React.createElement(StorageDashboardApp, { data }));
+          else window.ReactDOM.render(React.createElement(StorageDashboardApp, { data }), container);
+        } else {
+          renderFallbackBreakdown(container, data);
+        }
+      } catch (err) {
+        container.innerHTML = '<p class="msg">Unable to load storage breakdown.</p>';
+      }
+    }
 
     async function authenticate(endpoint) {
       authMsg.textContent = '';
@@ -2016,11 +3131,12 @@ app.get('/', (_req, res) => {
       sessionToken = data.token;
       document.getElementById('welcomeText').textContent = 'Signed in as ' + data.user.username;
       authSection.classList.add('hidden');
-      pairSection.classList.remove('hidden');
-      await loadQr();
+      dashboardSection.classList.remove('hidden');
+      await Promise.all([loadQr(), loadStorageBreakdown()]);
     }
 
     async function loadQr() {
+      if (!sessionToken) return;
       const res = await fetch('/api/auth/pair-token', {
         method: 'POST',
         headers: { 'Authorization': 'Bearer ' + sessionToken }
@@ -2033,9 +3149,10 @@ app.get('/', (_req, res) => {
     document.getElementById('loginBtn').onclick = () => authenticate('/api/auth/login');
     document.getElementById('registerBtn').onclick = () => authenticate('/api/auth/register');
     document.getElementById('refreshQrBtn').onclick = loadQr;
+    document.getElementById('refreshAllBtn').onclick = () => Promise.all([loadQr(), loadStorageBreakdown()]);
     document.getElementById('logoutBtn').onclick = () => {
       sessionToken = null;
-      pairSection.classList.add('hidden');
+      dashboardSection.classList.add('hidden');
       authSection.classList.remove('hidden');
     };
   </script>
@@ -2071,7 +3188,8 @@ export {
   cleanupStaleTempAndCodes,
   purgeExpiredTrashAndSpam,
   invalidateQuotaCache,
-  getQuotaForUser
+  getQuotaForUser,
+  getStorageBreakdownForUser
 };
 
 const isMainEntry = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

@@ -256,6 +256,60 @@ fun ServerHubScreen(
             }
         }
 
+        // Desktop WebDAV mount helper (Android itself stays on native REST delta-sync)
+        val normalizedBase = serverUrl.trim().trimEnd('/')
+        val webdavMountUrl = if (normalizedBase.isNotBlank()) "$normalizedBase/webdav" else "http://192.168.1.100:8443/webdav"
+        Card(
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)),
+            modifier = Modifier.testTag("server_webdav_card")
+        ) {
+            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Desktop WebDAV Mount",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Mount PocketDrive as a network drive on macOS Finder, Windows Explorer, or Linux davfs2 using your server username and password.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = webdavMountUrl,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
+                            modifier = Modifier.weight(1f)
+                        )
+                        androidx.compose.material3.IconButton(
+                            onClick = { clipboard.setText(AnnotatedString(webdavMountUrl)) },
+                            modifier = Modifier.testTag("copy_webdav_url_button")
+                        ) {
+                            Icon(
+                                Icons.Filled.ContentCopy,
+                                contentDescription = "Copy WebDAV URL",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = "Android does not use WebDAV — this app syncs over the faster native chunked REST + delta-sync protocol with Range streaming and ETag caching.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
         // Connect / Pair Card
         Card(
             shape = RoundedCornerShape(20.dp),

@@ -15,13 +15,15 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SharedDriveEntity::class,
         PermissionEntity::class,
         CommentEntity::class,
-        ActivityEventEntity::class
+        ActivityEventEntity::class,
+        CachedFileEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun driveDao(): DriveDao
+    abstract fun offlineCacheDao(): OfflineCacheDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -117,6 +119,61 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS cached_files (
+                        fileId TEXT NOT NULL PRIMARY KEY,
+                        localPath TEXT NOT NULL,
+                        mimeType TEXT NOT NULL,
+                        sizeBytes INTEGER NOT NULL,
+                        sha256 TEXT,
+                        cachedVersion INTEGER NOT NULL,
+                        isPinned INTEGER NOT NULL,
+                        status TEXT NOT NULL,
+                        retryCount INTEGER NOT NULL,
+                        lastError TEXT,
+                        downloadedAt INTEGER NOT NULL,
+                        lastAccessedAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_cached_files_status_isPinned ON cached_files(status, isPinned)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_cached_files_isPinned_lastAccessedAt ON cached_files(isPinned, lastAccessedAt)"
+                )
+                // Backfill existing local cache records so nothing cached before upgrade is lost
+                db.execSQL(
+                    """
+                    INSERT OR IGNORE INTO cached_files (
+                        fileId, localPath, mimeType, sizeBytes, sha256,
+                        cachedVersion, isPinned, status, retryCount, lastError,
+                        downloadedAt, lastAccessedAt
+                    )
+                    SELECT
+                        id,
+                        COALESCE(localCachePath, ''),
+                        mimeType,
+                        sizeBytes,
+                        NULL,
+                        remoteVersion,
+                        isOfflinePinned,
+                        CASE WHEN localCachePath IS NOT NULL AND localCachePath != '' THEN 'CACHED' ELSE 'QUEUED' END,
+                        0,
+                        NULL,
+                        updatedAt,
+                        CASE WHEN lastAccessedAt > 0 THEN lastAccessedAt ELSE updatedAt END
+                    FROM files
+                    WHERE isFolder = 0 AND isTrashed = 0 AND isSpam = 0
+                        AND ((localCachePath IS NOT NULL AND localCachePath != '') OR isOfflinePinned = 1)
+                    """.trimIndent()
+                )
+            }
+        }
+
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -127,7 +184,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "pocketdrive.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .build()
                     .also { INSTANCE = it }
             }

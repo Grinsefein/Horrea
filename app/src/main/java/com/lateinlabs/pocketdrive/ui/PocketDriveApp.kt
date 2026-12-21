@@ -7,6 +7,10 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -17,6 +21,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FloatingActionButton
@@ -29,6 +35,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -58,6 +65,7 @@ import com.lateinlabs.pocketdrive.ui.components.CreateNoteDialog
 import com.lateinlabs.pocketdrive.ui.components.DriveBottomNavigationBar
 import com.lateinlabs.pocketdrive.ui.components.DriveBrowserContent
 import com.lateinlabs.pocketdrive.ui.components.DriveNavigationDrawerContent
+import com.lateinlabs.pocketdrive.ui.components.DriveSelectionActionBar
 import com.lateinlabs.pocketdrive.ui.components.DriveSideNavigationRail
 import com.lateinlabs.pocketdrive.ui.components.DriveTopSearchBar
 import com.lateinlabs.pocketdrive.ui.components.FileActionsBottomSheet
@@ -83,6 +91,7 @@ import com.lateinlabs.pocketdrive.ui.components.SaveToDriveDialog
 import com.lateinlabs.pocketdrive.ui.components.ShareLinkDialog
 import com.lateinlabs.pocketdrive.ui.components.TabletDetailPane
 import com.lateinlabs.pocketdrive.ui.components.VersionHistoryDialog
+import com.lateinlabs.pocketdrive.ui.components.formatBytes
 import com.lateinlabs.pocketdrive.widget.PocketDriveWidgetProvider
 import com.lateinlabs.pocketdrive.ui.screens.DocumentScannerScreen
 import com.lateinlabs.pocketdrive.ui.screens.FilePreviewScreen
@@ -124,6 +133,8 @@ fun PocketDriveApp(
     var showCreateSharedDrive by remember { mutableStateOf(false) }
     var showRustSpecDialog by remember { mutableStateOf(false) }
     var showBatchMoveDialog by remember { mutableStateOf(false) }
+    var showBatchDeleteForeverConfirm by remember { mutableStateOf(false) }
+    var showEmptyTrashConfirm by remember { mutableStateOf(false) }
     var isFabExpanded by remember { mutableStateOf(true) }
 
     var actionTargetItem by remember { mutableStateOf<FileItemEntity?>(null) }
@@ -258,14 +269,14 @@ fun PocketDriveApp(
     }
 
     BackHandler(
-        enabled = uiState.selectedIds.isNotEmpty() ||
+        enabled = uiState.isSelectionMode ||
             drawerState.isOpen ||
             uiState.isSearchActive ||
             uiState.drawerDestination != null ||
             (uiState.selectedTab == DriveTab.FILES && uiState.folderStack.size > 1)
     ) {
         when {
-            uiState.selectedIds.isNotEmpty() -> viewModel.clearSelection()
+            uiState.isSelectionMode -> viewModel.clearSelection()
             drawerState.isOpen -> scope.launch { drawerState.close() }
             uiState.isSearchActive -> viewModel.setSearchActive(false)
             uiState.drawerDestination != null -> viewModel.clearDrawerDestination()
@@ -381,10 +392,19 @@ fun PocketDriveApp(
         when {
             showDocumentScanner -> {
                 DocumentScannerScreen(
+                    folders = uiState.allFolders,
+                    initialParentId = if (uiState.selectedTab == DriveTab.FILES) {
+                        uiState.folderStack.lastOrNull()?.id
+                    } else null,
                     onClose = { showDocumentScanner = false },
-                    onSavePdf = { pdfFile, suggestedName ->
+                    onSavePdf = { pdfFile, suggestedName, targetParentId ->
                         showDocumentScanner = false
-                        viewModel.importScannedPdf(pdfFile, suggestedName)
+                        viewModel.importScannedPdf(
+                            pdfFile = pdfFile,
+                            suggestedName = suggestedName,
+                            targetParentId = targetParentId,
+                            useExplicitParent = true
+                        )
                     }
                 )
             }
@@ -488,8 +508,11 @@ fun PocketDriveApp(
                                     }
                                 },
                                 topBar = {
+                                    val selectedItemsForBar = uiState.displayedItems.filter { it.id in uiState.selectedIds }
+                                    val allSelectedStarred = selectedItemsForBar.isNotEmpty() && selectedItemsForBar.all { it.isStarred }
                                     DriveTopSearchBar(
                                         uiState = uiState,
+                                        showInlineBatchActions = isExpandedScreen,
                                         onMenuClick = { scope.launch { drawerState.open() } },
                                         onBackClick = {
                                             if (uiState.isSearchActive) {
@@ -504,25 +527,59 @@ fun PocketDriveApp(
                                         onToggleLayout = viewModel::toggleViewLayout,
                                         onAccountClick = { showAccountOverlay = true },
                                         onClearSelection = viewModel::clearSelection,
-                                        onSelectAll = viewModel::selectAllDisplayed,
-                                        onBatchStar = { viewModel.batchStar(true) },
+                                        onSelectAll = viewModel::toggleSelectAllDisplayed,
+                                        onBatchDownload = viewModel::batchDownload,
+                                        onBatchStar = { viewModel.batchStar(!allSelectedStarred) },
                                         onBatchMove = { showBatchMoveDialog = true },
-                                        onBatchTrash = viewModel::batchTrash
+                                        onBatchTrash = viewModel::batchTrash,
+                                        onBatchRestore = {
+                                            viewModel.batchRestore(isSpamView = uiState.drawerDestination == DrawerDestination.SPAM)
+                                        },
+                                        onBatchDeleteForever = { showBatchDeleteForeverConfirm = true }
                                     )
                                 },
                                 bottomBar = {
                                     if (!isExpandedScreen) {
-                                        DriveBottomNavigationBar(
-                                            selectedTab = uiState.selectedTab,
-                                            hasDrawerOverride = uiState.drawerDestination != null,
-                                            pendingSyncCount = uiState.pendingSyncCount,
-                                            onSelectTab = viewModel::selectTab
-                                        )
+                                        val selectedItemsForBar = uiState.displayedItems.filter { it.id in uiState.selectedIds }
+                                        val allSelectedStarred = selectedItemsForBar.isNotEmpty() && selectedItemsForBar.all { it.isStarred }
+                                        AnimatedContent(
+                                            targetState = uiState.isSelectionMode,
+                                            transitionSpec = {
+                                                (androidx.compose.animation.slideInVertically(
+                                                    animationSpec = com.lateinlabs.pocketdrive.ui.theme.DriveMotion.bouncyIntOffset()
+                                                ) { it / 2 } + fadeIn(com.lateinlabs.pocketdrive.ui.theme.DriveMotion.effectsDefault())) togetherWith
+                                                    (androidx.compose.animation.slideOutVertically(
+                                                        animationSpec = com.lateinlabs.pocketdrive.ui.theme.DriveMotion.spatialFast()
+                                                    ) { it / 2 } + fadeOut(com.lateinlabs.pocketdrive.ui.theme.DriveMotion.effectsDefault()))
+                                            },
+                                            label = "bottom_bar_selection_morph"
+                                        ) { selecting ->
+                                            if (selecting) {
+                                                DriveSelectionActionBar(
+                                                    uiState = uiState,
+                                                    onBatchDownload = viewModel::batchDownload,
+                                                    onBatchMove = { showBatchMoveDialog = true },
+                                                    onBatchStar = { viewModel.batchStar(!allSelectedStarred) },
+                                                    onBatchTrash = viewModel::batchTrash,
+                                                    onBatchRestore = {
+                                                        viewModel.batchRestore(isSpamView = uiState.drawerDestination == DrawerDestination.SPAM)
+                                                    },
+                                                    onBatchDeleteForever = { showBatchDeleteForeverConfirm = true }
+                                                )
+                                            } else {
+                                                DriveBottomNavigationBar(
+                                                    selectedTab = uiState.selectedTab,
+                                                    hasDrawerOverride = uiState.drawerDestination != null,
+                                                    pendingSyncCount = uiState.pendingSyncCount,
+                                                    onSelectTab = viewModel::selectTab
+                                                )
+                                            }
+                                        }
                                     }
                                 },
                                 floatingActionButton = {
                                     val hideFab = uiState.config.readOnlyMode ||
-                                        uiState.selectedIds.isNotEmpty() ||
+                                        uiState.isSelectionMode ||
                                         uiState.drawerDestination in setOf(
                                             DrawerDestination.SERVER_HUB,
                                             DrawerDestination.STORAGE,
@@ -681,6 +738,7 @@ fun PocketDriveApp(
                                                     onPickBackupFolder = { backupFolderLauncher.launch(null) },
                                                     onRunBackupNow = viewModel::runAutoBackupNow,
                                                     onAutoPurgeChange = viewModel::setAutoPurgeEnabled,
+                                                    onTrashRetentionDaysChange = viewModel::setTrashRetentionDays,
                                                     onNetworkPolicyChange = viewModel::setSyncNetworkPolicy,
                                                     onDownloadQualityWifiChange = viewModel::setDownloadQualityWifi,
                                                     onDownloadQualityMeteredChange = viewModel::setDownloadQualityMetered,
@@ -724,7 +782,7 @@ fun PocketDriveApp(
                                                     DriveBrowserContent(
                                                         uiState = uiState,
                                                         onItemClick = { item ->
-                                                            if (uiState.selectedIds.isNotEmpty()) {
+                                                            if (uiState.isSelectionMode) {
                                                                 viewModel.toggleSelection(item.id)
                                                             } else if (item.syncStatus == SyncStatus.CONFLICT.name && !isTabletTwoPane) {
                                                                 viewModel.openConflictResolver(item)
@@ -749,7 +807,8 @@ fun PocketDriveApp(
                                                         onOpenServerHub = {
                                                             viewModel.openDrawerDestination(DrawerDestination.SERVER_HUB)
                                                         },
-                                                        onEmptyTrash = viewModel::emptyTrash,
+                                                        onEmptyTrash = { showEmptyTrashConfirm = true },
+                                                        onRestoreAllTrash = viewModel::restoreAllFromTrash,
                                                         onEmptySpam = viewModel::emptySpam,
                                                         onRestoreItem = { item -> viewModel.restoreFromTrash(item.id) },
                                                         onRemoveFromSpam = { item -> viewModel.removeFromSpam(item.id) },
@@ -757,7 +816,15 @@ fun PocketDriveApp(
                                                         onRefresh = viewModel::pullToRefresh,
                                                         onSyncNow = viewModel::triggerSyncNow,
                                                         onDismissError = { viewModel.setErrorBanner(null) },
-                                                        onFabExpandedChange = { expanded -> isFabExpanded = expanded }
+                                                        onFabExpandedChange = { expanded -> isFabExpanded = expanded },
+                                                        onEnterSelectMode = viewModel::enterSelectionMode,
+                                                        onRefreshOfflineCache = viewModel::refreshOfflineCache,
+                                                        onDismissDownloadProgress = {
+                                                            viewModel.dismissTransferProgress(com.lateinlabs.pocketdrive.ui.TransferKind.DOWNLOAD)
+                                                        },
+                                                        onDismissUploadProgress = {
+                                                            viewModel.dismissTransferProgress(com.lateinlabs.pocketdrive.ui.TransferKind.UPLOAD)
+                                                        }
                                                     )
                                                 }
                                                 if (isTabletTwoPane) {
@@ -934,16 +1001,93 @@ fun PocketDriveApp(
         }
 
         if (showBatchMoveDialog && uiState.selectedIds.isNotEmpty()) {
+            val selectedItems = uiState.displayedItems.filter { it.id in uiState.selectedIds }
+            val commonParentId = selectedItems.map { it.parentId }.distinct().singleOrNull()
+            val label = if (uiState.selectedIds.size == 1) "1 item" else "${uiState.selectedIds.size} items"
             MoveItemDialog(
-                title = "Move ${uiState.selectedIds.size} items",
+                title = "Move $label",
                 excludedIds = uiState.selectedIds,
-                currentParentId = null,
+                currentParentId = commonParentId,
                 allFolders = uiState.allFolders,
                 onDismiss = { showBatchMoveDialog = false },
                 onConfirmMove = { targetParentId ->
                     showBatchMoveDialog = false
                     viewModel.batchMove(targetParentId)
                 }
+            )
+        }
+
+        if (showBatchDeleteForeverConfirm && uiState.selectedIds.isNotEmpty()) {
+            val selectedItems = uiState.displayedItems.filter { it.id in uiState.selectedIds }
+            val count = uiState.selectedIds.size
+            val totalBytes = selectedItems.filter { !it.isFolder }.sumOf { it.sizeBytes }
+            val label = if (count == 1) "1 item" else "$count items"
+            val sizeSuffix = if (totalBytes > 0L) " (${formatBytes(totalBytes)})" else ""
+            AlertDialog(
+                onDismissRequest = { showBatchDeleteForeverConfirm = false },
+                shape = RoundedCornerShape(28.dp),
+                title = { Text("Delete $label forever?") },
+                text = {
+                    Text(
+                        "These $label$sizeSuffix will be permanently deleted and cannot be recovered.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            showBatchDeleteForeverConfirm = false
+                            viewModel.batchDeleteForever()
+                        },
+                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier.testTag("confirm_batch_delete_forever_btn")
+                    ) {
+                        Text("Delete forever")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showBatchDeleteForeverConfirm = false }) {
+                        Text("Cancel")
+                    }
+                },
+                modifier = Modifier.testTag("confirm_batch_delete_forever_dialog")
+            )
+        }
+
+        if (showEmptyTrashConfirm) {
+            val trashItems = uiState.displayedItems
+            val trashCount = trashItems.size
+            val trashBytes = trashItems.filter { !it.isFolder }.sumOf { it.sizeBytes }
+            val countLabel = if (trashCount == 1) "1 item" else "$trashCount items"
+            val sizeSuffix = if (trashBytes > 0L) " (${formatBytes(trashBytes)})" else ""
+            AlertDialog(
+                onDismissRequest = { showEmptyTrashConfirm = false },
+                shape = RoundedCornerShape(28.dp),
+                title = { Text("Empty Trash?") },
+                text = {
+                    Text(
+                        "$countLabel$sizeSuffix will be permanently deleted and cannot be recovered.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            showEmptyTrashConfirm = false
+                            viewModel.emptyTrash()
+                        },
+                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier.testTag("confirm_empty_trash_button")
+                    ) {
+                        Text("Empty Trash")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showEmptyTrashConfirm = false }) {
+                        Text("Cancel")
+                    }
+                },
+                modifier = Modifier.testTag("confirm_empty_trash_dialog")
             )
         }
 

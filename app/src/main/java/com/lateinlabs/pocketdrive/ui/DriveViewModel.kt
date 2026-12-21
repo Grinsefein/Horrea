@@ -5,9 +5,12 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.lateinlabs.pocketdrive.data.local.AppLanguage
+import com.lateinlabs.pocketdrive.data.local.CachedFileEntity
 import com.lateinlabs.pocketdrive.data.local.DownloadQuality
 import com.lateinlabs.pocketdrive.data.local.DriveRole
 import com.lateinlabs.pocketdrive.data.local.FileItemEntity
+import com.lateinlabs.pocketdrive.data.local.OfflineCacheStatus
+import com.lateinlabs.pocketdrive.data.local.OfflineCacheSummary
 import com.lateinlabs.pocketdrive.data.local.SavedAccount
 import com.lateinlabs.pocketdrive.data.local.ServerConfig
 import com.lateinlabs.pocketdrive.data.local.ShareQuality
@@ -24,6 +27,7 @@ import com.lateinlabs.pocketdrive.data.remote.PublicShareItemDto
 import com.lateinlabs.pocketdrive.data.repository.ConflictChoice
 import com.lateinlabs.pocketdrive.data.repository.DriveRepository
 import com.lateinlabs.pocketdrive.data.repository.FileVersionSummary
+import com.lateinlabs.pocketdrive.data.sync.DriveSyncScheduler
 import com.lateinlabs.pocketdrive.ui.theme.ThemeColorPreset
 import com.lateinlabs.pocketdrive.ui.theme.ThemeMode
 import retrofit2.HttpException
@@ -58,7 +62,14 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
-            runCatching { repository.autoPurgeExpiredTrashAndSpam(30) }
+            runCatching {
+                DriveSyncScheduler.schedulePeriodicTrashPurge(
+                    getApplication(),
+                    repository.prefs.getConfig().autoPurgeEnabled
+                )
+            }
+            runCatching { repository.autoPurgeExpiredTrashAndSpam() }
+            runCatching { repository.scheduleOrRefreshOfflineCache(periodic = true) }
         }
     }
 
@@ -98,7 +109,8 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
         repository.syncOpsFlow,
         repository.pendingSyncCountFlow,
         repository.localUsedBytesFlow,
-        repository.sharedDrivesFlow
+        repository.sharedDrivesFlow,
+        repository.offlineCacheEntriesFlow
     ) { values ->
         ListsBundle(
             allActive = @Suppress("UNCHECKED_CAST") (values[0] as List<FileItemEntity>),
@@ -108,7 +120,8 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
             syncOps = @Suppress("UNCHECKED_CAST") (values[4] as List<SyncOpEntity>),
             pendingSyncCount = values[5] as Int,
             localUsedBytes = values[6] as Long,
-            sharedDrives = @Suppress("UNCHECKED_CAST") (values[7] as List<SharedDriveEntity>)
+            sharedDrives = @Suppress("UNCHECKED_CAST") (values[7] as List<SharedDriveEntity>),
+            offlineCacheEntries = @Suppress("UNCHECKED_CAST") (values[8] as List<CachedFileEntity>)
         )
     }
 
@@ -207,6 +220,8 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
             isSearchActive = nav.isSearchActive,
             selectedMimeFilter = nav.mimeFilter,
             selectedIds = transient.selectedIds,
+            isSelectionModeExplicit = transient.isSelectionModeExplicit,
+            isBatchDownloading = transient.isBatchDownloading,
             displayedItems = sorted,
             suggestedItems = suggested,
             allFolders = activeItems.filter { it.isFolder },
@@ -233,7 +248,11 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
             isLoadingVersions = transient.isLoadingVersions,
             conflictItem = transient.conflictItem,
             sharedDrives = lists.sharedDrives,
-            evictableCacheBytes = transient.evictableCacheBytes
+            evictableCacheBytes = transient.evictableCacheBytes,
+            offlineCacheMap = lists.offlineCacheEntries.associateBy { it.fileId },
+            offlineCacheSummary = OfflineCacheSummary.fromEntries(lists.offlineCacheEntries),
+            activeDownloadProgress = transient.activeDownloadProgress,
+            activeUploadProgress = transient.activeUploadProgress
         )
     }.stateIn(
         scope = viewModelScope,
@@ -312,53 +331,260 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // Multi-select contextual actions
+    fun enterSelectionMode() {
+        transientFlow.update { it.copy(isSelectionModeExplicit = true) }
+    }
+
     fun toggleSelection(fileId: String) {
         transientFlow.update { state ->
             val next = if (fileId in state.selectedIds) state.selectedIds - fileId else state.selectedIds + fileId
-            state.copy(selectedIds = next)
+            state.copy(
+                selectedIds = next,
+                isSelectionModeExplicit = next.isNotEmpty()
+            )
         }
     }
 
     fun selectAllDisplayed() {
         val ids = uiState.value.displayedItems.map { it.id }.toSet()
-        transientFlow.update { it.copy(selectedIds = ids) }
+        transientFlow.update {
+            it.copy(
+                selectedIds = ids,
+                isSelectionModeExplicit = ids.isNotEmpty() || it.isSelectionModeExplicit
+            )
+        }
+    }
+
+    fun toggleSelectAllDisplayed() {
+        val displayedIds = uiState.value.displayedItems.map { it.id }.toSet()
+        if (displayedIds.isEmpty()) return
+        transientFlow.update { state ->
+            if (state.selectedIds.containsAll(displayedIds) && displayedIds.isNotEmpty()) {
+                state.copy(selectedIds = emptySet(), isSelectionModeExplicit = false)
+            } else {
+                state.copy(selectedIds = displayedIds, isSelectionModeExplicit = true)
+            }
+        }
     }
 
     fun clearSelection() {
-        transientFlow.update { it.copy(selectedIds = emptySet()) }
+        transientFlow.update { it.copy(selectedIds = emptySet(), isSelectionModeExplicit = false) }
     }
 
     fun batchStar(star: Boolean) {
         val ids = uiState.value.selectedIds.toList()
+        if (ids.isEmpty()) return
         clearSelection()
         viewModelScope.launch {
             repository.batchAction(ids, if (star) "star" else "unstar")
-                .onSuccess { postMessage(if (star) "Added ${ids.size} to Starred" else "Removed ${ids.size} from Starred") }
+                .onSuccess {
+                    val label = if (ids.size == 1) "1 item" else "${ids.size} items"
+                    postMessage(if (star) "Added $label to Starred" else "Removed $label from Starred")
+                }
                 .onFailure { setErrorBanner(it.message ?: "Couldn't update starred items") }
         }
     }
 
     fun batchMove(targetParentId: String?) {
         val ids = uiState.value.selectedIds.toList()
+        if (ids.isEmpty()) return
         clearSelection()
         viewModelScope.launch {
             repository.batchAction(ids, "move", targetParentId)
-                .onSuccess { postMessage("Moved ${ids.size} items") }
+                .onSuccess {
+                    val label = if (ids.size == 1) "1 item" else "${ids.size} items"
+                    postMessage("Moved $label")
+                }
                 .onFailure { setErrorBanner(it.message ?: "Couldn't move items") }
         }
     }
 
     fun batchTrash() {
         val ids = uiState.value.selectedIds.toList()
+        if (ids.isEmpty()) return
         clearSelection()
         viewModelScope.launch {
             repository.batchAction(ids, "trash")
                 .onSuccess {
-                    postUndoMessage("${ids.size} moved to trash") {
+                    val label = if (ids.size == 1) "1 item" else "${ids.size} items"
+                    postUndoMessage("$label moved to trash") {
                         viewModelScope.launch { repository.batchAction(ids, "restore") }
                     }
                 }
                 .onFailure { setErrorBanner(it.message ?: "Couldn't move items to trash") }
+        }
+    }
+
+    fun batchRestore(isSpamView: Boolean = false) {
+        val ids = uiState.value.selectedIds.toList()
+        if (ids.isEmpty()) return
+        clearSelection()
+        viewModelScope.launch {
+            if (isSpamView) {
+                repository.batchAction(ids, "unspam")
+                    .onSuccess {
+                        val label = if (ids.size == 1) "1 item" else "${ids.size} items"
+                        postMessage("Removed $label from Spam")
+                    }
+                    .onFailure { setErrorBanner(it.message ?: "Couldn't restore items") }
+            } else {
+                repository.batchRestoreFromTrashDetailed(ids)
+                    .onSuccess { result ->
+                        val label = if (result.restoredCount == 1) "1 item" else "${result.restoredCount} items"
+                        val suffix = if (result.restoredToRootCount > 0) {
+                            " (${result.restoredToRootCount} moved to My Drive)"
+                        } else {
+                            ""
+                        }
+                        postMessage("Restored $label$suffix")
+                    }
+                    .onFailure { setErrorBanner(it.message ?: "Couldn't restore items") }
+            }
+        }
+    }
+
+    fun batchDeleteForever() {
+        val ids = uiState.value.selectedIds.toList()
+        if (ids.isEmpty()) return
+        clearSelection()
+        viewModelScope.launch {
+            repository.batchAction(ids, "delete")
+                .onSuccess {
+                    val label = if (ids.size == 1) "1 item" else "${ids.size} items"
+                    postMessage("Deleted $label forever")
+                }
+                .onFailure { setErrorBanner(it.message ?: "Couldn't delete items") }
+        }
+    }
+
+    fun dismissTransferProgress(kind: TransferKind) {
+        transientFlow.update {
+            if (kind == TransferKind.DOWNLOAD) it.copy(activeDownloadProgress = null)
+            else it.copy(activeUploadProgress = null)
+        }
+    }
+
+    private fun scheduleTransferAutoDismiss(kind: TransferKind) {
+        viewModelScope.launch {
+            delay(2400L)
+            transientFlow.update { state ->
+                val target = if (kind == TransferKind.DOWNLOAD) state.activeDownloadProgress else state.activeUploadProgress
+                if (target != null && target.phase != TransferPhase.ACTIVE) {
+                    if (kind == TransferKind.DOWNLOAD) state.copy(activeDownloadProgress = null)
+                    else state.copy(activeUploadProgress = null)
+                } else {
+                    state
+                }
+            }
+        }
+    }
+
+    fun batchDownload() {
+        val selectedIds = uiState.value.selectedIds
+        if (selectedIds.isEmpty()) return
+        val items = uiState.value.displayedItems.filter { it.id in selectedIds }
+        if (items.isEmpty()) return
+        if (items.all { it.isFolder }) {
+            postMessage("Folders can't be downloaded directly — select files")
+            return
+        }
+        val downloadableItems = items.filter { !it.isFolder }
+        val totalBytes = downloadableItems.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+        clearSelection()
+        viewModelScope.launch {
+            val itemProgress = mutableMapOf<String, Float>()
+            transientFlow.update {
+                it.copy(
+                    isBatchDownloading = true,
+                    activeDownloadProgress = BatchTransferProgress(
+                        kind = TransferKind.DOWNLOAD,
+                        phase = TransferPhase.ACTIVE,
+                        completedCount = 0,
+                        totalCount = downloadableItems.size,
+                        currentFileName = downloadableItems.firstOrNull()?.name,
+                        bytesTransferred = 0L,
+                        totalBytes = totalBytes
+                    )
+                )
+            }
+            repository.batchDownloadToDownloads(items) { update ->
+                update.activeFileId?.let { id ->
+                    itemProgress[id] = update.activeFileFraction
+                }
+                transientFlow.update { state ->
+                    state.copy(
+                        activeDownloadProgress = BatchTransferProgress(
+                            kind = TransferKind.DOWNLOAD,
+                            phase = TransferPhase.ACTIVE,
+                            completedCount = update.completedCount,
+                            totalCount = update.totalCount,
+                            failedCount = update.failedCount,
+                            skippedCount = update.skippedFolderCount,
+                            currentFileName = update.currentFileName,
+                            bytesTransferred = update.bytesTransferred,
+                            totalBytes = update.totalBytes,
+                            itemProgress = itemProgress.toMap()
+                        )
+                    )
+                }
+            }
+                .onSuccess { result ->
+                    val phase = if (result.failedCount > 0 && result.savedCount == 0) {
+                        TransferPhase.FAILED
+                    } else {
+                        TransferPhase.COMPLETED
+                    }
+                    transientFlow.update { state ->
+                        state.copy(
+                            isBatchDownloading = false,
+                            activeDownloadProgress = state.activeDownloadProgress?.copy(
+                                phase = phase,
+                                completedCount = result.savedCount,
+                                failedCount = result.failedCount,
+                                skippedCount = result.skippedFolderCount,
+                                errorMessage = result.lastError
+                            )
+                        )
+                    }
+                    scheduleTransferAutoDismiss(TransferKind.DOWNLOAD)
+                    when {
+                        result.savedCount > 0 && result.failedCount == 0 && result.skippedFolderCount == 0 -> {
+                            val label = if (result.savedCount == 1) "1 file" else "${result.savedCount} files"
+                            postMessage("Downloaded $label to Downloads")
+                        }
+                        result.savedCount > 0 -> {
+                            val parts = buildList {
+                                add("Downloaded ${result.savedCount} file${if (result.savedCount == 1) "" else "s"}")
+                                if (result.skippedFolderCount > 0) {
+                                    add("${result.skippedFolderCount} folder${if (result.skippedFolderCount == 1) "" else "s"} skipped")
+                                }
+                                if (result.failedCount > 0) {
+                                    add("${result.failedCount} failed")
+                                }
+                            }
+                            postMessage(parts.joinToString(" · "))
+                        }
+                        result.failedCount > 0 -> {
+                            setErrorBanner(result.lastError ?: "Couldn't download selected files")
+                        }
+                        else -> {
+                            postMessage("Folders can't be downloaded directly — select files")
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    transientFlow.update { state ->
+                        state.copy(
+                            isBatchDownloading = false,
+                            activeDownloadProgress = state.activeDownloadProgress?.copy(
+                                phase = TransferPhase.FAILED,
+                                errorMessage = err.message ?: "Couldn't download selected files"
+                            )
+                        )
+                    }
+                    scheduleTransferAutoDismiss(TransferKind.DOWNLOAD)
+                    setErrorBanner(err.message ?: "Couldn't download selected files")
+                }
         }
     }
 
@@ -435,10 +661,19 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
     fun setAutoPurgeEnabled(enabled: Boolean) {
         viewModelScope.launch {
             repository.setAutoPurgeEnabled(enabled)
+            val days = uiState.value.config.trashRetentionDays
             postMessage(
-                if (enabled) "30-day Trash & Spam auto-purge enabled"
+                if (enabled) "$days-day Trash & Spam auto-purge enabled"
                 else "Auto-purge paused"
             )
+        }
+    }
+
+    fun setTrashRetentionDays(days: Int) {
+        val safeDays = days.coerceIn(1, 365)
+        viewModelScope.launch {
+            repository.setTrashRetentionDays(safeDays)
+            postMessage("Trash auto-delete set to $safeDays days")
         }
     }
 
@@ -597,12 +832,71 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
         } else null
         viewModelScope.launch {
             var imported = 0
+            var failed = 0
             var lastError: String? = null
-            uris.forEach { uri ->
-                repository.importFromUri(uri, targetParentId)
-                    .onSuccess { imported++ }
-                    .onFailure { lastError = it.message }
+            var completedBytes = 0L
+            transientFlow.update {
+                it.copy(
+                    activeUploadProgress = BatchTransferProgress(
+                        kind = TransferKind.UPLOAD,
+                        phase = TransferPhase.ACTIVE,
+                        completedCount = 0,
+                        totalCount = uris.size,
+                        currentFileName = uris.firstOrNull()?.lastPathSegment
+                    )
+                )
             }
+            uris.forEach { uri ->
+                var lastBytesForUri = 0L
+                var lastTotalForUri = 0L
+                repository.importFromUri(uri, targetParentId) { read, total, name ->
+                    lastBytesForUri = read
+                    lastTotalForUri = total
+                    transientFlow.update { state ->
+                        state.copy(
+                            activeUploadProgress = BatchTransferProgress(
+                                kind = TransferKind.UPLOAD,
+                                phase = TransferPhase.ACTIVE,
+                                completedCount = imported,
+                                totalCount = uris.size,
+                                failedCount = failed,
+                                currentFileName = name,
+                                bytesTransferred = completedBytes + read,
+                                totalBytes = (completedBytes + total).coerceAtLeast(completedBytes + read)
+                            )
+                        )
+                    }
+                }
+                    .onSuccess {
+                        imported++
+                        completedBytes += if (lastBytesForUri > 0L) lastBytesForUri else it.sizeBytes
+                    }
+                    .onFailure {
+                        failed++
+                        completedBytes += lastTotalForUri.coerceAtLeast(0L)
+                        lastError = it.message
+                    }
+                transientFlow.update { state ->
+                    state.copy(
+                        activeUploadProgress = state.activeUploadProgress?.copy(
+                            completedCount = imported,
+                            failedCount = failed,
+                            bytesTransferred = completedBytes
+                        )
+                    )
+                }
+            }
+            transientFlow.update { state ->
+                state.copy(
+                    activeUploadProgress = state.activeUploadProgress?.copy(
+                        phase = if (failed > 0 && imported == 0) TransferPhase.FAILED else TransferPhase.COMPLETED,
+                        completedCount = imported,
+                        failedCount = failed,
+                        errorMessage = lastError
+                    )
+                )
+            }
+            scheduleTransferAutoDismiss(TransferKind.UPLOAD)
             if (imported > 0) {
                 val msg = if (imported == 1) "Uploaded 1 file" else "Uploaded $imported files"
                 postMessage(msg)
@@ -702,9 +996,30 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
 
     fun restoreFromTrash(fileId: String) {
         viewModelScope.launch {
-            runCatching { repository.restoreFromTrash(fileId) }
-                .onSuccess { restored -> if (restored) postMessage("Restored from trash") }
+            runCatching { repository.restoreFromTrashDetailed(fileId) }
+                .onSuccess { result ->
+                    if (result.restored) {
+                        val message = if (result.restoredToRootFallback) {
+                            "Restored to My Drive (original folder unavailable)"
+                        } else {
+                            "Restored from trash"
+                        }
+                        postMessage(message)
+                    }
+                }
                 .onFailure { setErrorBanner(it.message ?: "Couldn't restore item") }
+        }
+    }
+
+    fun restoreAllFromTrash() {
+        viewModelScope.launch {
+            runCatching { repository.restoreAllFromTrash() }
+                .onSuccess { count ->
+                    if (count > 0) {
+                        postMessage(if (count == 1) "Restored 1 item" else "Restored $count items")
+                    }
+                }
+                .onFailure { setErrorBanner(it.message ?: "Couldn't restore trash") }
         }
     }
 
@@ -764,9 +1079,27 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.toggleOfflinePin(fileId)
                 .onSuccess { pinned ->
-                    postMessage(if (pinned) "File made available offline" else "Removed from offline")
+                    if (pinned) {
+                        val entry = repository.getOfflineCacheEntry(fileId)
+                        postMessage(
+                            if (entry?.status == OfflineCacheStatus.QUEUED.name) {
+                                "Queued for offline download when connected"
+                            } else {
+                                "File made available offline"
+                            }
+                        )
+                    } else {
+                        postMessage("Removed from offline")
+                    }
                 }
                 .onFailure { setErrorBanner(it.message ?: "Couldn't update offline cache") }
+        }
+    }
+
+    fun refreshOfflineCache() {
+        viewModelScope.launch {
+            repository.scheduleOrRefreshOfflineCache(periodic = false)
+            postMessage("Refreshing offline cache in background…")
         }
     }
 
@@ -1382,16 +1715,26 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun importScannedPdf(pdfFile: File, suggestedName: String) {
-        val targetParentId = if (selectedTabFlow.value == DriveTab.FILES) {
+    fun importScannedPdf(
+        pdfFile: File,
+        suggestedName: String,
+        targetParentId: String? = null,
+        useExplicitParent: Boolean = false
+    ) {
+        val resolvedParentId = if (useExplicitParent) {
+            targetParentId
+        } else if (selectedTabFlow.value == DriveTab.FILES) {
             folderStackFlow.value.lastOrNull()?.id
         } else null
         viewModelScope.launch {
             val uri = Uri.fromFile(pdfFile)
-            repository.importFromUri(uri, targetParentId, overrideName = suggestedName)
+            repository.importFromUri(uri, resolvedParentId, overrideName = suggestedName)
                 .onSuccess {
                     runCatching { pdfFile.delete() }
-                    postMessage("Saved scanned PDF \"${it.name}\"")
+                    val folderLabel = resolvedParentId?.let { id ->
+                        uiState.value.allFolders.find { f -> f.id == id }?.name
+                    } ?: "My Drive"
+                    postMessage("Saved \"${it.name}\" to $folderLabel")
                 }
                 .onFailure { setErrorBanner(it.message ?: "Couldn't save scanned PDF") }
         }
@@ -1407,6 +1750,7 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
         val syncOps: List<SyncOpEntity>,
         val pendingSyncCount: Int,
         val localUsedBytes: Long,
-        val sharedDrives: List<SharedDriveEntity>
+        val sharedDrives: List<SharedDriveEntity>,
+        val offlineCacheEntries: List<CachedFileEntity>
     )
 }

@@ -131,6 +131,7 @@ fun DriveBrowserContent(
     onNewNoteClick: () -> Unit,
     onOpenServerHub: () -> Unit,
     onEmptyTrash: () -> Unit,
+    onRestoreAllTrash: () -> Unit = {},
     onEmptySpam: () -> Unit = {},
     onRestoreItem: (FileItemEntity) -> Unit,
     onRemoveFromSpam: (FileItemEntity) -> Unit = {},
@@ -138,7 +139,11 @@ fun DriveBrowserContent(
     onRefresh: () -> Unit,
     onSyncNow: () -> Unit,
     onDismissError: () -> Unit,
-    onFabExpandedChange: (Boolean) -> Unit
+    onFabExpandedChange: (Boolean) -> Unit,
+    onEnterSelectMode: () -> Unit = {},
+    onRefreshOfflineCache: () -> Unit = {},
+    onDismissDownloadProgress: () -> Unit = {},
+    onDismissUploadProgress: () -> Unit = {}
 ) {
     val items = uiState.displayedItems
     val showHomeTabs = uiState.drawerDestination == null &&
@@ -273,11 +278,57 @@ fun DriveBrowserContent(
                 )
             }
 
+            BatchTransferProgressBanner(
+                progress = uiState.activeUploadProgress,
+                onDismiss = onDismissUploadProgress
+            )
+            BatchTransferProgressBanner(
+                progress = uiState.activeDownloadProgress,
+                onDismiss = onDismissDownloadProgress
+            )
+
             if (uiState.drawerDestination == DrawerDestination.TRASH && items.isNotEmpty() && !uiState.config.readOnlyMode) {
-                TrashHeaderBanner(onEmptyTrash = onEmptyTrash)
+                val retentionDays = uiState.config.trashRetentionDays.coerceIn(1, 365)
+                val nowMs = System.currentTimeMillis()
+                val totalTrashBytes = remember(items) {
+                    items.filter { !it.isFolder }.sumOf { it.sizeBytes }
+                }
+                val expiringSoonCount = remember(items, retentionDays) {
+                    items.count { item ->
+                        val elapsedDays = ((nowMs - (item.trashedAt ?: item.updatedAt)).coerceAtLeast(0L)) / 86_400_000L
+                        (retentionDays.toLong() - elapsedDays).coerceAtLeast(0L) <= 3L
+                    }
+                }
+                val selectedInTrash = remember(items, uiState.selectedIds) {
+                    items.filter { it.id in uiState.selectedIds }
+                }
+                val selectedTrashBytes = remember(selectedInTrash) {
+                    selectedInTrash.filter { !it.isFolder }.sumOf { it.sizeBytes }
+                }
+                TrashHeaderBanner(
+                    itemCount = items.size,
+                    totalBytes = totalTrashBytes,
+                    expiringSoonCount = expiringSoonCount,
+                    retentionDays = retentionDays,
+                    isSelectionMode = uiState.isSelectionMode,
+                    selectedCount = selectedInTrash.size,
+                    selectedBytes = selectedTrashBytes,
+                    onRestoreAll = onRestoreAllTrash,
+                    onEmptyTrash = onEmptyTrash
+                )
             }
             if (uiState.drawerDestination == DrawerDestination.SPAM && items.isNotEmpty() && !uiState.config.readOnlyMode) {
                 SpamHeaderBanner(onEmptySpam = onEmptySpam)
+            }
+            val isOfflineView = uiState.drawerDestination == DrawerDestination.OFFLINE ||
+                (uiState.drawerDestination == null && uiState.selectedTab == DriveTab.FILES && uiState.filesSubTab == FilesSubTab.OFFLINE)
+            if (isOfflineView) {
+                OfflineCacheStatusBanner(
+                    summary = uiState.offlineCacheSummary,
+                    isOnline = uiState.networkStatus.isConnected,
+                    showRefreshButton = uiState.config.activeMode == StorageMode.SELF_HOSTED,
+                    onRefreshClick = onRefreshOfflineCache
+                )
             }
 
             if (showBreadcrumbs) {
@@ -300,7 +351,9 @@ fun DriveBrowserContent(
                     else -> uiState.folderStack.lastOrNull()?.name ?: "My Drive"
                 },
                 sortOption = uiState.config.sortOption,
-                onSortChange = onSortChange
+                onSortChange = onSortChange,
+                showSelectButton = items.isNotEmpty() && !uiState.isSelectionMode,
+                onSelectModeClick = onEnterSelectMode
             )
 
             AnimatedContent(
@@ -340,6 +393,7 @@ fun DriveBrowserContent(
                             DriveActivityFeedCard(
                                 item = item,
                                 isSelected = item.id in uiState.selectedIds,
+                                isSelectionMode = uiState.isSelectionMode,
                                 onClick = { onItemClick(item) },
                                 onLongClick = { onItemLongClick(item) },
                                 onMoreClick = { onItemMoreClick(item) },
@@ -363,7 +417,10 @@ fun DriveBrowserContent(
                             item(span = { GridItemSpan(maxLineSpan) }) {
                                 SuggestedCarouselSection(
                                     suggested = uiState.suggestedItems,
+                                    selectedIds = uiState.selectedIds,
+                                    isSelectionMode = uiState.isSelectionMode,
                                     onItemClick = onItemClick,
+                                    onItemLongClick = onItemLongClick,
                                     onItemMoreClick = onItemMoreClick
                                 )
                             }
@@ -371,13 +428,23 @@ fun DriveBrowserContent(
 
                         items(items, key = { it.id }) { item ->
                             val isSelected = item.id in uiState.selectedIds
+                            val activeItemProgress = uiState.activeDownloadProgress?.itemProgress?.get(item.id)
+                                ?.takeIf { uiState.activeDownloadProgress.phase == com.lateinlabs.pocketdrive.ui.TransferPhase.ACTIVE }
                             DriveGridCard(
                                 item = item,
                                 isSelected = isSelected,
+                                isSelectionMode = uiState.isSelectionMode,
+                                isTrashView = uiState.drawerDestination == DrawerDestination.TRASH,
+                                retentionDays = uiState.config.trashRetentionDays,
+                                transferProgress = activeItemProgress,
                                 onClick = { onItemClick(item) },
                                 onLongClick = { onItemLongClick(item) },
                                 onMoreClick = { onItemMoreClick(item) },
-                                modifier = Modifier.animateItem()
+                                modifier = Modifier.animateItem(
+                                    fadeInSpec = DriveMotion.effectsDefault(),
+                                    placementSpec = DriveMotion.bouncyIntOffset(),
+                                    fadeOutSpec = DriveMotion.effectsDefault()
+                                )
                             )
                         }
                     }
@@ -394,7 +461,10 @@ fun DriveBrowserContent(
                             item {
                                 SuggestedCarouselSection(
                                     suggested = uiState.suggestedItems,
+                                    selectedIds = uiState.selectedIds,
+                                    isSelectionMode = uiState.isSelectionMode,
                                     onItemClick = onItemClick,
+                                    onItemLongClick = onItemLongClick,
                                     onItemMoreClick = onItemMoreClick
                                 )
                             }
@@ -402,13 +472,25 @@ fun DriveBrowserContent(
 
                         items(items, key = { it.id }) { item ->
                             val isSelected = item.id in uiState.selectedIds
+                            val downloadFraction = uiState.activeDownloadProgress?.itemProgress?.get(item.id)
+                                ?.takeIf { uiState.activeDownloadProgress.phase == com.lateinlabs.pocketdrive.ui.TransferPhase.ACTIVE }
+                            val transferLabel = when {
+                                downloadFraction != null -> "Downloading"
+                                !item.isFolder && item.syncStatus == SyncStatus.PENDING_UPLOAD.name -> "Queued to upload"
+                                else -> null
+                            }
                             DriveListItemRow(
                                 item = item,
                                 isSelected = isSelected,
+                                isSelectionMode = uiState.isSelectionMode,
                                 isTrashView = uiState.drawerDestination == DrawerDestination.TRASH,
                                 isSpamView = uiState.drawerDestination == DrawerDestination.SPAM,
                                 isReadOnly = uiState.config.readOnlyMode,
                                 showActivitySubtitle = isActivityFeed,
+                                retentionDays = uiState.config.trashRetentionDays,
+                                cacheEntry = uiState.offlineCacheMap[item.id],
+                                transferProgress = downloadFraction,
+                                transferLabel = transferLabel,
                                 onClick = { onItemClick(item) },
                                 onLongClick = { onItemLongClick(item) },
                                 onMoreClick = { onItemMoreClick(item) },
@@ -420,7 +502,11 @@ fun DriveBrowserContent(
                                     }
                                 },
                                 onDeleteForever = { onDeleteForever(item) },
-                                modifier = Modifier.animateItem()
+                                modifier = Modifier.animateItem(
+                                    fadeInSpec = DriveMotion.effectsDefault(),
+                                    placementSpec = DriveMotion.bouncyIntOffset(),
+                                    fadeOutSpec = DriveMotion.effectsDefault()
+                                )
                             )
                         }
                     }

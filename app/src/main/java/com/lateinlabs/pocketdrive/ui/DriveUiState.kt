@@ -5,9 +5,11 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.lateinlabs.pocketdrive.data.local.AppLanguage
+import com.lateinlabs.pocketdrive.data.local.CachedFileEntity
 import com.lateinlabs.pocketdrive.data.local.DownloadQuality
 import com.lateinlabs.pocketdrive.data.local.DriveRole
 import com.lateinlabs.pocketdrive.data.local.FileItemEntity
+import com.lateinlabs.pocketdrive.data.local.OfflineCacheSummary
 import com.lateinlabs.pocketdrive.data.local.SavedAccount
 import com.lateinlabs.pocketdrive.data.local.ServerConfig
 import com.lateinlabs.pocketdrive.data.local.ShareQuality
@@ -106,6 +108,39 @@ data class GuestShareState(
     val info: PublicShareInfoResponse? = null
 )
 
+enum class TransferKind {
+    UPLOAD,
+    DOWNLOAD
+}
+
+enum class TransferPhase {
+    ACTIVE,
+    COMPLETED,
+    FAILED
+}
+
+data class BatchTransferProgress(
+    val kind: TransferKind,
+    val phase: TransferPhase = TransferPhase.ACTIVE,
+    val completedCount: Int = 0,
+    val totalCount: Int = 0,
+    val failedCount: Int = 0,
+    val skippedCount: Int = 0,
+    val currentFileName: String? = null,
+    val bytesTransferred: Long = 0L,
+    val totalBytes: Long = 0L,
+    val itemProgress: Map<String, Float> = emptyMap(),
+    val errorMessage: String? = null
+) {
+    val fraction: Float
+        get() = when {
+            phase == TransferPhase.COMPLETED -> 1f
+            totalBytes > 0L -> (bytesTransferred.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+            totalCount > 0 -> ((completedCount + failedCount + skippedCount).toFloat() / totalCount.toFloat()).coerceIn(0f, 1f)
+            else -> 0f
+        }
+}
+
 data class DriveUiState(
     val config: ServerConfig = ServerConfig(),
     val selectedTab: DriveTab = DriveTab.HOME,
@@ -117,6 +152,8 @@ data class DriveUiState(
     val isSearchActive: Boolean = false,
     val selectedMimeFilter: MimeFilter = MimeFilter.ALL,
     val selectedIds: Set<String> = emptySet(),
+    val isSelectionModeExplicit: Boolean = false,
+    val isBatchDownloading: Boolean = false,
     val displayedItems: List<FileItemEntity> = emptyList(),
     val suggestedItems: List<FileItemEntity> = emptyList(),
     val allFolders: List<FileItemEntity> = emptyList(),
@@ -141,10 +178,17 @@ data class DriveUiState(
     val isLoadingVersions: Boolean = false,
     val conflictItem: FileItemEntity? = null,
     val sharedDrives: List<SharedDriveEntity> = emptyList(),
-    val evictableCacheBytes: Long = 0L
-)
+    val evictableCacheBytes: Long = 0L,
+    val offlineCacheMap: Map<String, CachedFileEntity> = emptyMap(),
+    val offlineCacheSummary: OfflineCacheSummary = OfflineCacheSummary(),
+    val activeDownloadProgress: BatchTransferProgress? = null,
+    val activeUploadProgress: BatchTransferProgress? = null
+) {
+    val isSelectionMode: Boolean
+        get() = selectedIds.isNotEmpty() || isSelectionModeExplicit
+}
 
-private data class NavFilterInput(
+internal data class NavFilterInput(
     val tab: DriveTab,
     val homeSubTab: HomeSubTab,
     val filesSubTab: FilesSubTab,
@@ -155,8 +199,10 @@ private data class NavFilterInput(
     val mimeFilter: MimeFilter
 )
 
-private data class TransientStatus(
+internal data class TransientStatus(
     val selectedIds: Set<String> = emptySet(),
+    val isSelectionModeExplicit: Boolean = false,
+    val isBatchDownloading: Boolean = false,
     val isConnecting: Boolean = false,
     val isRefreshing: Boolean = false,
     val isExportingBundle: Boolean = false,
@@ -173,5 +219,7 @@ private data class TransientStatus(
     val versionHistoryItems: List<FileVersionSummary> = emptyList(),
     val isLoadingVersions: Boolean = false,
     val conflictItem: FileItemEntity? = null,
-    val evictableCacheBytes: Long = 0L
+    val evictableCacheBytes: Long = 0L,
+    val activeDownloadProgress: BatchTransferProgress? = null,
+    val activeUploadProgress: BatchTransferProgress? = null
 )

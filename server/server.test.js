@@ -935,3 +935,404 @@ test('30-day auto-purge deletes expired trash and spam while keeping recent item
   assert.equal(db.prepare('SELECT id FROM files WHERE id = ?').get(oldSpam.id), undefined);
   assert.ok(db.prepare('SELECT id FROM files WHERE id = ?').get(freshTrash.id));
 });
+
+test('storage breakdown endpoint groups categories and extensions and dashboard includes Recharts', async () => {
+  const aliceLogin = await (await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'alice', password: 'password123' })
+  })).json();
+  const aliceHeaders = { Authorization: `Bearer ${aliceLogin.token}`, 'Content-Type': 'application/json' };
+  const userId = aliceLogin.user.id;
+  const now = Date.now();
+
+  const insertFile = db.prepare(`
+    INSERT INTO files (id, user_id, parent_id, name, is_folder, mime_type, size_bytes, is_starred, is_spam, is_trashed, version, created_at, updated_at)
+    VALUES (?, ?, NULL, ?, 0, ?, ?, 0, ?, ?, 1, ?, ?)
+  `);
+  insertFile.run('bd-img-1', userId, 'sunset.jpg', 'image/jpeg', 2000, 0, 0, now, now);
+  insertFile.run('bd-pdf-1', userId, 'contract.pdf', 'application/pdf', 3000, 0, 0, now, now);
+  insertFile.run('bd-vid-1', userId, 'clip.mp4', 'video/mp4', 5000, 0, 0, now, now);
+  insertFile.run('bd-trash-1', userId, 'old.jpg', 'image/jpeg', 1500, 0, 1, now, now);
+  insertFile.run('bd-spam-1', userId, 'junk.zip', 'application/zip', 500, 1, 0, now, now);
+
+  const bdRes = await fetch(`${baseUrl}/api/storage/breakdown`, { headers: aliceHeaders });
+  assert.equal(bdRes.status, 200);
+  const bd = await bdRes.json();
+
+  const byKey = Object.fromEntries(bd.categories.map((c) => [c.key, c]));
+  assert.ok(byKey.images.bytes >= 2000);
+  assert.ok(byKey.pdfs.bytes >= 3000);
+  assert.ok(byKey.videos.bytes >= 5000);
+  assert.ok(bd.trashedBytes >= 1500);
+  assert.ok(bd.spamBytes >= 500);
+  assert.ok(Array.isArray(bd.byFileType) && bd.byFileType.some((t) => t.label === '.MP4'));
+  assert.ok(bd.byFileType.some((t) => t.label === '.PDF'));
+
+  const pageRes = await fetch(`${baseUrl}/`);
+  assert.equal(pageRes.status, 200);
+  const html = await pageRes.text();
+  assert.match(html, /recharts@2\.12\.7/);
+  assert.match(html, /PieChart/);
+  assert.match(html, /BarChart/);
+  assert.match(html, /\/api\/storage\/breakdown/);
+});
+
+test('trash status, restore endpoints, freedBytes, and 30-day purge remove version snapshot files', async () => {
+  const aliceLogin = await (await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'alice', password: 'password123' })
+  })).json();
+  const aliceHeaders = { Authorization: `Bearer ${aliceLogin.token}`, 'Content-Type': 'application/json' };
+  const userId = aliceLogin.user.id;
+  const now = Date.now();
+
+  // Create a trashed folder with a nested child, and another child whose parent stays trashed
+  const fA = await (await fetch(`${baseUrl}/api/folders`, {
+    method: 'POST',
+    headers: aliceHeaders,
+    body: JSON.stringify({ name: 'Restore Tree Parent' })
+  })).json();
+  const fAChild = await (await fetch(`${baseUrl}/api/folders`, {
+    method: 'POST',
+    headers: aliceHeaders,
+    body: JSON.stringify({ name: 'Restore Tree Child', parentId: fA.id })
+  })).json();
+  await fetch(`${baseUrl}/api/files/${fA.id}`, {
+    method: 'PATCH',
+    headers: aliceHeaders,
+    body: JSON.stringify({ isTrashed: true })
+  });
+
+  // Upload a versioned file into Trash and create a .ver snapshot on disk
+  const boundary = '----TrashVersionBoundary';
+  const uploadBody = Buffer.from(
+    `--${boundary}\r\n` +
+    `Content-Disposition: form-data; name="id"\r\n\r\ntrash-ver-file-1\r\n` +
+    `--${boundary}\r\n` +
+    `Content-Disposition: form-data; name="name"\r\n\r\ntrash-ver.txt\r\n` +
+    `--${boundary}\r\n` +
+    `Content-Disposition: form-data; name="mimeType"\r\n\r\ntext/plain\r\n` +
+    `--${boundary}\r\n` +
+    `Content-Disposition: form-data; name="file"; filename="trash-ver.txt"\r\n` +
+    `Content-Type: text/plain\r\n\r\nVersion One Body\r\n` +
+    `--${boundary}--\r\n`
+  );
+  const upRes = await fetch(`${baseUrl}/api/files/upload`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${aliceLogin.token}`,
+      'Content-Type': `multipart/form-data; boundary=${boundary}`
+    },
+    body: uploadBody
+  });
+  assert.equal(upRes.status, 201);
+
+  // Trigger a content update so a .ver snapshot file is written to disk and indexed in file_versions
+  const updRes = await fetch(`${baseUrl}/api/files/trash-ver-file-1/content`, {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${aliceLogin.token}`, 'Content-Type': 'text/plain' },
+    body: 'Version Two Body Longer Text'
+  });
+  assert.equal(updRes.status, 200);
+  const verRow = db.prepare('SELECT storage_key FROM file_versions WHERE file_id = ?').get('trash-ver-file-1');
+  assert.ok(verRow && verRow.storage_key);
+  const verDiskPath = path.join(tmpDataDir, 'storage', userId, verRow.storage_key);
+  assert.equal(fs.existsSync(verDiskPath), true);
+
+  // Trash the versioned file and backdate by 35 days so it's expiring soon & purgeable
+  await fetch(`${baseUrl}/api/files/trash-ver-file-1`, {
+    method: 'PATCH',
+    headers: aliceHeaders,
+    body: JSON.stringify({ isTrashed: true })
+  });
+  const thirtyFiveDaysAgo = now - 35 * 24 * 60 * 60 * 1000;
+  db.prepare('UPDATE files SET trashed_at = ? WHERE id = ?').run(thirtyFiveDaysAgo, 'trash-ver-file-1');
+
+  // Check GET /api/trash/status
+  const statusRes = await fetch(`${baseUrl}/api/trash/status`, { headers: aliceHeaders });
+  assert.equal(statusRes.status, 200);
+  const status = await statusRes.json();
+  assert.ok(status.count >= 3);
+  assert.ok(status.totalBytes >= 28);
+  assert.equal(status.retentionDays, 30);
+  assert.ok(status.expiringSoonCount >= 1);
+  assert.ok(typeof status.nextPurgeAt === 'number');
+
+  // Restore single child whose parent is still trashed -> restoredToRoot: true
+  const singleRestoreRes = await fetch(`${baseUrl}/api/files/${fAChild.id}/restore`, {
+    method: 'POST',
+    headers: aliceHeaders
+  });
+  assert.equal(singleRestoreRes.status, 200);
+  const singleRestore = await singleRestoreRes.json();
+  assert.equal(singleRestore.restoredToRoot, true);
+  assert.equal(singleRestore.item.parentId, null);
+
+  // Create a fresh folder + child and trash the folder so both are trashed together
+  const fB = await (await fetch(`${baseUrl}/api/folders`, {
+    method: 'POST',
+    headers: aliceHeaders,
+    body: JSON.stringify({ name: 'Restore All Parent' })
+  })).json();
+  const fBChild = await (await fetch(`${baseUrl}/api/folders`, {
+    method: 'POST',
+    headers: aliceHeaders,
+    body: JSON.stringify({ name: 'Restore All Child', parentId: fB.id })
+  })).json();
+  const trashBRes = await fetch(`${baseUrl}/api/files/${fB.id}`, {
+    method: 'PATCH',
+    headers: aliceHeaders,
+    body: JSON.stringify({ isTrashed: true })
+  });
+  assert.equal(trashBRes.status, 200);
+
+  // Purge expired first -> should delete trash-ver-file-1 and unlink its .ver snapshot file
+  const purgeRes = await fetch(`${baseUrl}/api/trash/expired?days=30`, {
+    method: 'DELETE',
+    headers: aliceHeaders
+  });
+  assert.equal(purgeRes.status, 200);
+  const purgeBody = await purgeRes.json();
+  assert.ok(purgeBody.purged >= 1);
+  assert.ok(purgeBody.freedBytes >= 28);
+  assert.equal(purgeBody.retentionDays, 30);
+  assert.equal(fs.existsSync(verDiskPath), false);
+  assert.equal(db.prepare('SELECT id FROM file_versions WHERE file_id = ?').get('trash-ver-file-1'), undefined);
+
+  // Restore all remaining trashed items -> fBChild stays inside fB
+  const restoreAllRes = await fetch(`${baseUrl}/api/trash/restore-all`, {
+    method: 'POST',
+    headers: aliceHeaders
+  });
+  assert.equal(restoreAllRes.status, 200);
+  const restoreAllBody = await restoreAllRes.json();
+  assert.ok(restoreAllBody.restored >= 3);
+  const restoredChildRow = db.prepare('SELECT parent_id, is_trashed FROM files WHERE id = ?').get(fBChild.id);
+  assert.equal(restoredChildRow.is_trashed, 0);
+  assert.equal(restoredChildRow.parent_id, fB.id);
+
+  // Empty trash reports freedBytes
+  const emptyRes = await fetch(`${baseUrl}/api/trash`, {
+    method: 'DELETE',
+    headers: aliceHeaders
+  });
+  assert.equal(emptyRes.status, 200);
+  const emptyBody = await emptyRes.json();
+  assert.equal(typeof emptyBody.emptied, 'number');
+  assert.equal(typeof emptyBody.freedBytes, 'number');
+});
+
+function rawDavRequest(urlStr, { method = 'GET', headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(urlStr);
+    const req = http.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port,
+        path: parsed.pathname + parsed.search,
+        method,
+        headers
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            text: () => Buffer.concat(chunks).toString('utf8'),
+            buffer: () => Buffer.concat(chunks)
+          });
+        });
+      }
+    );
+    req.on('error', reject);
+    if (body !== null) req.write(body);
+    req.end();
+  });
+}
+
+test('WebDAV desktop mount supports full RFC 4918 lifecycle with Trash recovery and isolation', async () => {
+  // Register two isolated users
+  const regA = await fetch(`${baseUrl}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'dav_alice', password: 'password-alice-123' })
+  });
+  assert.equal(regA.status, 201);
+  const aliceData = await regA.json();
+  const aliceBasic = 'Basic ' + Buffer.from('dav_alice:password-alice-123').toString('base64');
+
+  const regB = await fetch(`${baseUrl}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'dav_bob', password: 'password-bob-123' })
+  });
+  assert.equal(regB.status, 201);
+  const bobBasic = 'Basic ' + Buffer.from('dav_bob:password-bob-123').toString('base64');
+
+  // 1. OPTIONS exposes DAV 1, 2 for Finder/Explorer
+  const optRes = await rawDavRequest(`${baseUrl}/webdav/`, { method: 'OPTIONS' });
+  assert.equal(optRes.status, 200);
+  assert.equal(optRes.headers['dav'], '1, 2');
+  assert.ok(String(optRes.headers['allow']).includes('PROPFIND'));
+  assert.ok(String(optRes.headers['allow']).includes('MKCOL'));
+  assert.equal(optRes.headers['x-pocketdrive-protocol'], 'webdav-desktop-mount');
+
+  // 2. Unauthenticated request receives Basic challenge
+  const unauthRes = await rawDavRequest(`${baseUrl}/webdav/`, { method: 'PROPFIND' });
+  assert.equal(unauthRes.status, 401);
+  assert.ok(String(unauthRes.headers['www-authenticate']).includes('Basic'));
+
+  // 3. Path traversal is blocked (URL normalizes %2e%2e outside /webdav -> 404; %5c/%2f rejected -> 400)
+  const traversalRes = await rawDavRequest(`${baseUrl}/webdav/%2e%2e/secret.txt`, {
+    method: 'GET',
+    headers: { Authorization: aliceBasic }
+  });
+  assert.ok(traversalRes.status === 400 || traversalRes.status === 404);
+  const backslashRes = await rawDavRequest(`${baseUrl}/webdav/..%5csecret.txt`, {
+    method: 'GET',
+    headers: { Authorization: aliceBasic }
+  });
+  assert.equal(backslashRes.status, 400);
+
+  // 4. MKCOL creates a folder and rejects duplicates
+  const mkRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs`, {
+    method: 'MKCOL',
+    headers: { Authorization: aliceBasic }
+  });
+  assert.equal(mkRes.status, 201);
+  const mkDupRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs`, {
+    method: 'MKCOL',
+    headers: { Authorization: aliceBasic }
+  });
+  assert.equal(mkDupRes.status, 405);
+
+  // 5. PUT creates a file, then overwrites it creating a version snapshot
+  const put1 = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs/notes.txt`, {
+    method: 'PUT',
+    headers: { Authorization: aliceBasic, 'Content-Type': 'text/plain' },
+    body: Buffer.from('Version one hello world')
+  });
+  assert.equal(put1.status, 201);
+
+  const put2 = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs/notes.txt`, {
+    method: 'PUT',
+    headers: { Authorization: aliceBasic, 'Content-Type': 'text/plain' },
+    body: Buffer.from('Version two updated content!')
+  });
+  assert.equal(put2.status, 204);
+
+  const fileRow = db
+    .prepare("SELECT id, version FROM files WHERE user_id = ? AND name = 'notes.txt'")
+    .get(aliceData.user.id);
+  assert.ok(fileRow);
+  assert.equal(fileRow.version, 2);
+  const versionRows = db
+    .prepare('SELECT id FROM file_versions WHERE file_id = ? AND user_id = ?')
+    .all(fileRow.id, aliceData.user.id);
+  assert.equal(versionRows.length, 1);
+
+  // 6. PROPFIND Depth: 1 lists collection and properly XML-escapes '&'
+  const propRes = await rawDavRequest(`${baseUrl}/webdav/`, {
+    method: 'PROPFIND',
+    headers: { Authorization: aliceBasic, Depth: '1' }
+  });
+  assert.equal(propRes.status, 207);
+  const propXml = propRes.text();
+  assert.ok(propXml.includes('<D:multistatus'));
+  assert.ok(propXml.includes('Work &amp; Docs'));
+  assert.ok(propXml.includes('<D:collection/>'));
+
+  // 7. Cross-user isolation: Bob cannot see Alice's folder
+  const bobPropRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs`, {
+    method: 'PROPFIND',
+    headers: { Authorization: bobBasic, Depth: '0' }
+  });
+  assert.equal(bobPropRes.status, 404);
+
+  // 8. GET supports RFC 9110 byte ranges and HEAD returns Content-Length
+  const headRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs/notes.txt`, {
+    method: 'HEAD',
+    headers: { Authorization: aliceBasic }
+  });
+  assert.equal(headRes.status, 200);
+  assert.equal(Number(headRes.headers['content-length']), Buffer.byteLength('Version two updated content!'));
+
+  const rangeRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs/notes.txt`, {
+    method: 'GET',
+    headers: { Authorization: aliceBasic, Range: 'bytes=0-10' }
+  });
+  assert.equal(rangeRes.status, 206);
+  assert.equal(rangeRes.text(), 'Version two');
+
+  // 9. LOCK & UNLOCK return valid lockdiscovery XML & token
+  const lockRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs/notes.txt`, {
+    method: 'LOCK',
+    headers: { Authorization: aliceBasic }
+  });
+  assert.equal(lockRes.status, 200);
+  assert.ok(String(lockRes.headers['lock-token']).includes('opaquelocktoken:'));
+  assert.ok(lockRes.text().includes('<D:activelock>'));
+
+  const unlockRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs/notes.txt`, {
+    method: 'UNLOCK',
+    headers: { Authorization: aliceBasic, 'Lock-Token': lockRes.headers['lock-token'] }
+  });
+  assert.equal(unlockRes.status, 204);
+
+  // 10. COPY and MOVE work; moving a folder into itself is rejected (403)
+  const copyRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs/notes.txt`, {
+    method: 'COPY',
+    headers: {
+      Authorization: aliceBasic,
+      Destination: `${baseUrl}/webdav/Work%20%26%20Docs/notes-copy.txt`
+    }
+  });
+  assert.equal(copyRes.status, 201);
+
+  const moveRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs/notes-copy.txt`, {
+    method: 'MOVE',
+    headers: {
+      Authorization: aliceBasic,
+      Destination: `${baseUrl}/webdav/notes-moved.txt`
+    }
+  });
+  assert.equal(moveRes.status, 201);
+
+  await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs/Sub`, {
+    method: 'MKCOL',
+    headers: { Authorization: aliceBasic }
+  });
+  const cycleRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs`, {
+    method: 'MOVE',
+    headers: {
+      Authorization: aliceBasic,
+      Destination: `${baseUrl}/webdav/Work%20%26%20Docs/Sub/Loop`
+    }
+  });
+  assert.equal(cycleRes.status, 403);
+
+  // 11. DELETE moves item to PocketDrive Trash (disappears from WebDAV, recoverable via DB/API)
+  const delRes = await rawDavRequest(`${baseUrl}/webdav/notes-moved.txt`, {
+    method: 'DELETE',
+    headers: { Authorization: aliceBasic }
+  });
+  assert.equal(delRes.status, 204);
+
+  const afterDelGet = await rawDavRequest(`${baseUrl}/webdav/notes-moved.txt`, {
+    method: 'GET',
+    headers: { Authorization: aliceBasic }
+  });
+  assert.equal(afterDelGet.status, 404);
+
+  const trashedRow = db
+    .prepare("SELECT is_trashed FROM files WHERE user_id = ? AND name = 'notes-moved.txt'")
+    .get(aliceData.user.id);
+  assert.equal(trashedRow.is_trashed, 1);
+});
+
+
+

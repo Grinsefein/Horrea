@@ -7,12 +7,13 @@ import { filesRepo } from '../repositories/files.repository.ts';
 import { uploadsRepo } from '../repositories/shares.repository.ts';
 import { escapeLikePattern, sanitizeFileName } from '../utils/files.ts';
 import {
+  collectSubtreeIds,
   deleteFileTree,
   getQuotaForUser,
   invalidateQuotaCache,
   isDescendantFolder,
   moveFileSafe,
-  purgeExpiredTrashAndSpam,
+  purgeExpiredTrashAndSpamDetailed,
   resolveUserStoragePath,
   runWithUploadLock,
   setFolderTreeSpamState,
@@ -677,29 +678,85 @@ export async function deleteFile(userId: string, id: string): Promise<ServiceRes
   return { status: 200, body: { deleted: true, id: item.id } };
 }
 
+export function restoreFile(userId: string, id: string, baseUrl: string): ServiceResult {
+  const item = filesRepo.getByIdUser(id, userId);
+  if (!item) return { status: 404, body: { error: 'Item not found.' } };
+  let restoredToRoot = false;
+  if (item.parent_id) {
+    const parent = filesRepo.getByIdUser(item.parent_id, userId);
+    if (!parent || parent.is_trashed === 1 || parent.is_spam === 1) {
+      restoredToRoot = true;
+    }
+  }
+  setFolderTreeTrashState(userId, item.id, false, Date.now());
+  const updated = filesRepo.getByIdUser(item.id, userId);
+  return {
+    status: 200,
+    body: {
+      item: updated ? serializeFileRow(updated, baseUrl) : null,
+      restoredToRoot,
+    },
+  };
+}
+
+export function restoreAllTrash(userId: string): ServiceResult {
+  const trashed = db.all<{ id: string; parent_id: string | null }>(
+    'SELECT id, parent_id FROM files WHERE user_id = ? AND is_trashed = 1',
+    [userId],
+  );
+  if (trashed.length === 0) {
+    return { status: 200, body: { restored: 0, restoredToRootCount: 0 } };
+  }
+  const trashedIds = new Set(trashed.map((r) => r.id));
+  const roots = trashed.filter((r) => !r.parent_id || !trashedIds.has(r.parent_id));
+  const now = Date.now();
+  let restoredToRootCount = 0;
+  for (const root of roots) {
+    if (root.parent_id) {
+      const parent = filesRepo.getByIdUser(root.parent_id, userId);
+      if (!parent || parent.is_trashed === 1 || parent.is_spam === 1) {
+        restoredToRootCount++;
+      }
+    }
+    setFolderTreeTrashState(userId, root.id, false, now);
+  }
+  return { status: 200, body: { restored: trashed.length, restoredToRootCount } };
+}
+
 export async function emptyTrash(userId: string): Promise<ServiceResult> {
   const trashed = db.all<{ id: string }>(
     'SELECT id FROM files WHERE user_id = ? AND is_trashed = 1',
     [userId],
   );
   let emptied = 0;
+  let freedBytes = 0;
   for (const row of trashed) {
-    if (filesRepo.getByIdUser(row.id, userId)) {
+    const existing = filesRepo.getByIdUser(row.id, userId);
+    if (existing) {
+      if (existing.is_folder === 1) {
+        for (const sid of collectSubtreeIds(userId, row.id)) {
+          const sub = filesRepo.getByIdUser(sid, userId);
+          if (sub && sub.is_folder !== 1) freedBytes += Number(sub.size_bytes || 0);
+        }
+      } else {
+        freedBytes += Number(existing.size_bytes || 0);
+      }
       await deleteFileTree(userId, row.id);
       emptied++;
     }
   }
   invalidateQuotaCache(userId);
-  return { status: 200, body: { emptied } };
+  return { status: 200, body: { emptied, freedBytes } };
 }
 
 export async function purgeExpired(userId: string, daysRaw: unknown): Promise<ServiceResult> {
   const days = Number.parseInt(String(daysRaw || config.autoPurgeDays), 10);
-  const purged = await purgeExpiredTrashAndSpam(
-    Number.isFinite(days) && days > 0 ? days : config.autoPurgeDays,
-    userId,
-  );
-  return { status: 200, body: { purged } };
+  const retentionDays = Number.isFinite(days) && days > 0 ? days : config.autoPurgeDays;
+  const result = await purgeExpiredTrashAndSpamDetailed(retentionDays, userId);
+  return {
+    status: 200,
+    body: { purged: result.purged, freedBytes: result.freedBytes, retentionDays },
+  };
 }
 
 export async function emptySpam(userId: string): Promise<ServiceResult> {
