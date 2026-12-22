@@ -2,7 +2,14 @@ package com.lateinlabs.pocketdrive.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -55,6 +62,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
@@ -64,6 +72,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.lateinlabs.pocketdrive.R
+import com.lateinlabs.pocketdrive.data.grpc.GrpcSyncState
 import com.lateinlabs.pocketdrive.data.local.StorageMode
 import com.lateinlabs.pocketdrive.data.local.SyncOpStatus
 import com.lateinlabs.pocketdrive.ui.DriveUiState
@@ -71,6 +80,7 @@ import com.lateinlabs.pocketdrive.ui.components.AnimatedSyncWaveBar
 import com.lateinlabs.pocketdrive.ui.components.formatRelativeDate
 import com.lateinlabs.pocketdrive.ui.theme.JetBrainsMonoFamily
 import com.lateinlabs.pocketdrive.ui.theme.LocalDriveColors
+import java.net.URI
 
 @Composable
 fun ServerHubScreen(
@@ -85,7 +95,9 @@ fun ServerHubScreen(
     onSaveToDownloadsClick: () -> Unit,
     onShareZipClick: () -> Unit,
     onSaveAsZipClick: () -> Unit,
-    onCopyComposeSnippet: () -> Unit
+    onCopyComposeSnippet: () -> Unit,
+    onPingGrpc: () -> Unit = {},
+    onSyncGrpc: () -> Unit = {}
 ) {
     BackHandler { onBack() }
 
@@ -227,6 +239,12 @@ fun ServerHubScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    GrpcStatusPillBadge(
+                        state = uiState.grpcStatus.state,
+                        activeStreams = uiState.grpcStatus.activeStreams,
+                        latencyMs = uiState.grpcStatus.latencyMs,
+                        testTag = "grpc_header_badge"
+                    )
                 }
 
                 if (isSelfHosted) {
@@ -256,22 +274,45 @@ fun ServerHubScreen(
             }
         }
 
-        // Desktop WebDAV mount helper (Android itself stays on native REST delta-sync)
-        val normalizedBase = serverUrl.trim().trimEnd('/')
-        val webdavMountUrl = if (normalizedBase.isNotBlank()) "$normalizedBase/webdav" else "http://192.168.1.100:8443/webdav"
+        // High-performance gRPC Bidirectional Sync telemetry card
+        val grpcHost = remember(serverUrl) {
+            runCatching {
+                val raw = serverUrl.trim()
+                URI(if ("://" in raw) raw else "http://$raw").host
+            }.getOrNull().takeUnless { it.isNullOrBlank() } ?: "192.168.1.100"
+        }
+        val grpcEndpoint = uiState.grpcStatus.endpoint.ifBlank { "grpc://$grpcHost:${uiState.config.grpcPort}" }
         Card(
             shape = RoundedCornerShape(20.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)),
-            modifier = Modifier.testTag("server_webdav_card")
+            modifier = Modifier.testTag("server_grpc_card")
         ) {
-            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "gRPC Bidirectional Sync",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer
+                    ) {
+                        Text(
+                            text = uiState.grpcStatus.transport,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
                 Text(
-                    text = "Desktop WebDAV Mount",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    text = "Mount PocketDrive as a network drive on macOS Finder, Windows Explorer, or Linux davfs2 using your server username and password.",
+                    text = "Full-duplex HTTP/2 Protobuf streaming delivers instant cross-device delta sync with automatic gRPC-Web fallback.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -286,27 +327,72 @@ fun ServerHubScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = webdavMountUrl,
+                            text = grpcEndpoint,
                             style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
                             modifier = Modifier.weight(1f)
                         )
                         androidx.compose.material3.IconButton(
-                            onClick = { clipboard.setText(AnnotatedString(webdavMountUrl)) },
-                            modifier = Modifier.testTag("copy_webdav_url_button")
+                            onClick = { clipboard.setText(AnnotatedString(grpcEndpoint)) },
+                            modifier = Modifier.testTag("copy_grpc_endpoint_button")
                         ) {
                             Icon(
                                 Icons.Filled.ContentCopy,
-                                contentDescription = "Copy WebDAV URL",
+                                contentDescription = "Copy gRPC endpoint",
                                 modifier = Modifier.size(18.dp)
                             )
                         }
                     }
                 }
-                Text(
-                    text = "Android does not use WebDAV — this app syncs over the faster native chunked REST + delta-sync protocol with Range streaming and ETag caching.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    GrpcStatTile(
+                        label = "Streams",
+                        value = uiState.grpcStatus.activeStreams.toString(),
+                        modifier = Modifier.weight(1f)
+                    )
+                    GrpcStatTile(
+                        label = "RTT",
+                        value = if (uiState.grpcStatus.latencyMs > 0L) "${uiState.grpcStatus.latencyMs} ms" else "—",
+                        modifier = Modifier.weight(1f)
+                    )
+                    GrpcStatTile(
+                        label = "Frames",
+                        value = "${uiState.grpcStatus.framesIn}/${uiState.grpcStatus.framesOut}",
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                uiState.grpcStatus.lastError?.takeIf { it.isNotBlank() }?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onPingGrpc,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("ping_grpc_button")
+                    ) {
+                        Text("Test Ping")
+                    }
+                    FilledTonalButton(
+                        onClick = onSyncGrpc,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("sync_grpc_button")
+                    ) {
+                        Icon(Icons.Filled.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Sync Stream")
+                    }
+                }
             }
         }
 
@@ -529,3 +615,103 @@ fun SyncQueueScreen(
         }
     }
 }
+
+@Composable
+private fun GrpcStatusPillBadge(
+    state: GrpcSyncState,
+    activeStreams: Int,
+    latencyMs: Long,
+    testTag: String
+) {
+    val isLive = state == GrpcSyncState.STREAMING || state == GrpcSyncState.CONNECTED
+    val isBusy = state == GrpcSyncState.CONNECTING || state == GrpcSyncState.RECONNECTING
+    val dotColor = when (state) {
+        GrpcSyncState.STREAMING -> MaterialTheme.colorScheme.primary
+        GrpcSyncState.CONNECTED -> MaterialTheme.colorScheme.tertiary
+        GrpcSyncState.CONNECTING, GrpcSyncState.RECONNECTING -> MaterialTheme.colorScheme.secondary
+        GrpcSyncState.ERROR -> MaterialTheme.colorScheme.error
+        GrpcSyncState.IDLE -> MaterialTheme.colorScheme.outline
+    }
+    val containerColor = when (state) {
+        GrpcSyncState.STREAMING -> MaterialTheme.colorScheme.primaryContainer
+        GrpcSyncState.CONNECTED -> MaterialTheme.colorScheme.tertiaryContainer
+        GrpcSyncState.ERROR -> MaterialTheme.colorScheme.errorContainer
+        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val contentColor = when (state) {
+        GrpcSyncState.STREAMING -> MaterialTheme.colorScheme.onPrimaryContainer
+        GrpcSyncState.CONNECTED -> MaterialTheme.colorScheme.onTertiaryContainer
+        GrpcSyncState.ERROR -> MaterialTheme.colorScheme.onErrorContainer
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val pulseTransition = rememberInfiniteTransition(label = "grpc_badge_pulse")
+    val pulseScale by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = if (isLive || isBusy) 1.38f else 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = if (state == GrpcSyncState.STREAMING) 850 else 1500),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "grpc_dot_scale"
+    )
+    val label = when {
+        state == GrpcSyncState.STREAMING && activeStreams > 0 -> "H2 · $activeStreams"
+        latencyMs > 0L && isLive -> "${latencyMs}ms"
+        else -> state.label
+    }
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = containerColor,
+        modifier = Modifier.testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .graphicsLayer {
+                        scaleX = pulseScale
+                        scaleY = pulseScale
+                    }
+                    .clip(CircleShape)
+                    .background(dotColor)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = contentColor
+            )
+        }
+    }
+}
+
+@Composable
+private fun GrpcStatTile(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+        modifier = modifier
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+            Text(
+                text = label.uppercase(),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleSmall.copy(fontFamily = JetBrainsMonoFamily),
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+

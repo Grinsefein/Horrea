@@ -125,7 +125,7 @@ class DocumentScannerTest {
     }
 
     @Test
-    fun serverHubScreen_displaysWebDavDesktopMountCardAndProtocolNote() {
+    fun serverHubScreen_displaysGrpcSyncCardReplacingWebDav() {
         composeRule.setContent {
             PocketDriveTheme {
                 ServerHubScreen(
@@ -145,9 +145,11 @@ class DocumentScannerTest {
             }
         }
 
-        composeRule.onNodeWithTag("server_webdav_card").assertIsDisplayed()
-        composeRule.onNodeWithTag("copy_webdav_url_button").assertIsDisplayed()
-        composeRule.onNodeWithText("Desktop WebDAV Mount").assertIsDisplayed()
-        composeRule.onNodeWithText("http://192.168.1.100:8443/webdav").assertIsDisplayed()
+        composeRule.onNodeWithTag("server_grpc_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("grpc_header_badge").assertIsDisplayed()
+        composeRule.onNodeWithTag("copy_grpc_endpoint_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("ping_grpc_button").assertIsDisplayed()
+        composeRule.onNodeWithText("gRPC Bidirectional Sync").assertIsDisplayed()
+        composeRule.onNodeWithText("Desktop WebDAV Mount").assertDoesNotExist()
     }
 }

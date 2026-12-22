@@ -670,7 +670,9 @@ fun PocketDriveApp(
                                                     },
                                                     onCopyComposeSnippet = {
                                                         viewModel.postMessage("Copied docker-compose.yml")
-                                                    }
+                                                    },
+                                                    onPingGrpc = viewModel::pingGrpcNow,
+                                                    onSyncGrpc = viewModel::syncViaGrpcNow
                                                 )
                                             }
 

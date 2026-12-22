@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import http2 from 'node:http2';
 import { registerHooks } from 'node:module';
 
 // Provide lightweight functional shims when running outside an npm-installed node_modules tree
@@ -1124,215 +1125,237 @@ test('trash status, restore endpoints, freedBytes, and 30-day purge remove versi
   assert.equal(typeof emptyBody.freedBytes, 'number');
 });
 
-function rawDavRequest(urlStr, { method = 'GET', headers = {}, body = null } = {}) {
-  return new Promise((resolve, reject) => {
-    const parsed = new URL(urlStr);
-    const req = http.request(
-      {
-        hostname: parsed.hostname,
-        port: parsed.port,
-        path: parsed.pathname + parsed.search,
-        method,
-        headers
-      },
-      (res) => {
-        const chunks = [];
-        res.on('data', (c) => chunks.push(c));
-        res.on('end', () => {
-          resolve({
-            status: res.statusCode,
-            headers: res.headers,
-            text: () => Buffer.concat(chunks).toString('utf8'),
-            buffer: () => Buffer.concat(chunks)
-          });
-        });
-      }
-    );
-    req.on('error', reject);
-    if (body !== null) req.write(body);
-    req.end();
+test('gRPC protobuf codec and GrpcFrameDecoder handle round-trips and fragmented chunks', () => {
+  const sampleDelta = {
+    id: 'file-123',
+    parentId: 'folder-abc',
+    name: 'Quarterly Report.pdf',
+    isFolder: false,
+    mimeType: 'application/pdf',
+    sizeBytes: 40960,
+    version: 3,
+    isTrashed: false,
+    isStarred: true,
+    updatedAtMs: 1734000000123
+  };
+  const encodedClient = srvMod.encodeSyncClientFrame({
+    clientId: 'android-test',
+    sinceCursor: 1733999000000,
+    sentAtMs: 1734000000999,
+    eventType: 'UPSERT',
+    delta: sampleDelta
   });
-}
+  const decodedClient = srvMod.decodeSyncClientFrame(encodedClient);
+  assert.equal(decodedClient.clientId, 'android-test');
+  assert.equal(decodedClient.sinceCursor, 1733999000000);
+  assert.equal(decodedClient.eventType, 'UPSERT');
+  assert.deepEqual(decodedClient.delta, sampleDelta);
 
-test('WebDAV desktop mount supports full RFC 4918 lifecycle with Trash recovery and isolation', async () => {
-  // Register two isolated users
-  const regA = await fetch(`${baseUrl}/api/auth/register`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'dav_alice', password: 'password-alice-123' })
-  });
-  assert.equal(regA.status, 201);
-  const aliceData = await regA.json();
-  const aliceBasic = 'Basic ' + Buffer.from('dav_alice:password-alice-123').toString('base64');
-
-  const regB = await fetch(`${baseUrl}/api/auth/register`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'dav_bob', password: 'password-bob-123' })
-  });
-  assert.equal(regB.status, 201);
-  const bobBasic = 'Basic ' + Buffer.from('dav_bob:password-bob-123').toString('base64');
-
-  // 1. OPTIONS exposes DAV 1, 2 for Finder/Explorer
-  const optRes = await rawDavRequest(`${baseUrl}/webdav/`, { method: 'OPTIONS' });
-  assert.equal(optRes.status, 200);
-  assert.equal(optRes.headers['dav'], '1, 2');
-  assert.ok(String(optRes.headers['allow']).includes('PROPFIND'));
-  assert.ok(String(optRes.headers['allow']).includes('MKCOL'));
-  assert.equal(optRes.headers['x-pocketdrive-protocol'], 'webdav-desktop-mount');
-
-  // 2. Unauthenticated request receives Basic challenge
-  const unauthRes = await rawDavRequest(`${baseUrl}/webdav/`, { method: 'PROPFIND' });
-  assert.equal(unauthRes.status, 401);
-  assert.ok(String(unauthRes.headers['www-authenticate']).includes('Basic'));
-
-  // 3. Path traversal is blocked (URL normalizes %2e%2e outside /webdav -> 404; %5c/%2f rejected -> 400)
-  const traversalRes = await rawDavRequest(`${baseUrl}/webdav/%2e%2e/secret.txt`, {
-    method: 'GET',
-    headers: { Authorization: aliceBasic }
-  });
-  assert.ok(traversalRes.status === 400 || traversalRes.status === 404);
-  const backslashRes = await rawDavRequest(`${baseUrl}/webdav/..%5csecret.txt`, {
-    method: 'GET',
-    headers: { Authorization: aliceBasic }
-  });
-  assert.equal(backslashRes.status, 400);
-
-  // 4. MKCOL creates a folder and rejects duplicates
-  const mkRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs`, {
-    method: 'MKCOL',
-    headers: { Authorization: aliceBasic }
-  });
-  assert.equal(mkRes.status, 201);
-  const mkDupRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs`, {
-    method: 'MKCOL',
-    headers: { Authorization: aliceBasic }
-  });
-  assert.equal(mkDupRes.status, 405);
-
-  // 5. PUT creates a file, then overwrites it creating a version snapshot
-  const put1 = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs/notes.txt`, {
-    method: 'PUT',
-    headers: { Authorization: aliceBasic, 'Content-Type': 'text/plain' },
-    body: Buffer.from('Version one hello world')
-  });
-  assert.equal(put1.status, 201);
-
-  const put2 = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs/notes.txt`, {
-    method: 'PUT',
-    headers: { Authorization: aliceBasic, 'Content-Type': 'text/plain' },
-    body: Buffer.from('Version two updated content!')
-  });
-  assert.equal(put2.status, 204);
-
-  const fileRow = db
-    .prepare("SELECT id, version FROM files WHERE user_id = ? AND name = 'notes.txt'")
-    .get(aliceData.user.id);
-  assert.ok(fileRow);
-  assert.equal(fileRow.version, 2);
-  const versionRows = db
-    .prepare('SELECT id FROM file_versions WHERE file_id = ? AND user_id = ?')
-    .all(fileRow.id, aliceData.user.id);
-  assert.equal(versionRows.length, 1);
-
-  // 6. PROPFIND Depth: 1 lists collection and properly XML-escapes '&'
-  const propRes = await rawDavRequest(`${baseUrl}/webdav/`, {
-    method: 'PROPFIND',
-    headers: { Authorization: aliceBasic, Depth: '1' }
-  });
-  assert.equal(propRes.status, 207);
-  const propXml = propRes.text();
-  assert.ok(propXml.includes('<D:multistatus'));
-  assert.ok(propXml.includes('Work &amp; Docs'));
-  assert.ok(propXml.includes('<D:collection/>'));
-
-  // 7. Cross-user isolation: Bob cannot see Alice's folder
-  const bobPropRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs`, {
-    method: 'PROPFIND',
-    headers: { Authorization: bobBasic, Depth: '0' }
-  });
-  assert.equal(bobPropRes.status, 404);
-
-  // 8. GET supports RFC 9110 byte ranges and HEAD returns Content-Length
-  const headRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs/notes.txt`, {
-    method: 'HEAD',
-    headers: { Authorization: aliceBasic }
-  });
-  assert.equal(headRes.status, 200);
-  assert.equal(Number(headRes.headers['content-length']), Buffer.byteLength('Version two updated content!'));
-
-  const rangeRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs/notes.txt`, {
-    method: 'GET',
-    headers: { Authorization: aliceBasic, Range: 'bytes=0-10' }
-  });
-  assert.equal(rangeRes.status, 206);
-  assert.equal(rangeRes.text(), 'Version two');
-
-  // 9. LOCK & UNLOCK return valid lockdiscovery XML & token
-  const lockRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs/notes.txt`, {
-    method: 'LOCK',
-    headers: { Authorization: aliceBasic }
-  });
-  assert.equal(lockRes.status, 200);
-  assert.ok(String(lockRes.headers['lock-token']).includes('opaquelocktoken:'));
-  assert.ok(lockRes.text().includes('<D:activelock>'));
-
-  const unlockRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs/notes.txt`, {
-    method: 'UNLOCK',
-    headers: { Authorization: aliceBasic, 'Lock-Token': lockRes.headers['lock-token'] }
-  });
-  assert.equal(unlockRes.status, 204);
-
-  // 10. COPY and MOVE work; moving a folder into itself is rejected (403)
-  const copyRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs/notes.txt`, {
-    method: 'COPY',
-    headers: {
-      Authorization: aliceBasic,
-      Destination: `${baseUrl}/webdav/Work%20%26%20Docs/notes-copy.txt`
-    }
-  });
-  assert.equal(copyRes.status, 201);
-
-  const moveRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs/notes-copy.txt`, {
-    method: 'MOVE',
-    headers: {
-      Authorization: aliceBasic,
-      Destination: `${baseUrl}/webdav/notes-moved.txt`
-    }
-  });
-  assert.equal(moveRes.status, 201);
-
-  await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs/Sub`, {
-    method: 'MKCOL',
-    headers: { Authorization: aliceBasic }
-  });
-  const cycleRes = await rawDavRequest(`${baseUrl}/webdav/Work%20%26%20Docs`, {
-    method: 'MOVE',
-    headers: {
-      Authorization: aliceBasic,
-      Destination: `${baseUrl}/webdav/Work%20%26%20Docs/Sub/Loop`
-    }
-  });
-  assert.equal(cycleRes.status, 403);
-
-  // 11. DELETE moves item to PocketDrive Trash (disappears from WebDAV, recoverable via DB/API)
-  const delRes = await rawDavRequest(`${baseUrl}/webdav/notes-moved.txt`, {
-    method: 'DELETE',
-    headers: { Authorization: aliceBasic }
-  });
-  assert.equal(delRes.status, 204);
-
-  const afterDelGet = await rawDavRequest(`${baseUrl}/webdav/notes-moved.txt`, {
-    method: 'GET',
-    headers: { Authorization: aliceBasic }
-  });
-  assert.equal(afterDelGet.status, 404);
-
-  const trashedRow = db
-    .prepare("SELECT is_trashed FROM files WHERE user_id = ? AND name = 'notes-moved.txt'")
-    .get(aliceData.user.id);
-  assert.equal(trashedRow.is_trashed, 1);
+  const f1 = srvMod.encodeGrpcFrame(encodedClient);
+  const f2 = srvMod.encodeGrpcFrame(
+    srvMod.encodeSyncServerFrame({
+      serverCursor: 1734000001234,
+      sentAtMs: 1734000001234,
+      eventType: 'WELCOME',
+      activeStreams: 2,
+      message: 'ready'
+    })
+  );
+  const combined = Buffer.concat([f1, f2]);
+  const decoder = new srvMod.GrpcFrameDecoder();
+  const decodedFrames = [];
+  // Feed 3 bytes at a time to simulate arbitrary TCP/HTTP2 chunk fragmentation
+  for (let i = 0; i < combined.length; i += 3) {
+    decodedFrames.push(...decoder.push(combined.subarray(i, Math.min(i + 3, combined.length))));
+  }
+  assert.equal(decodedFrames.length, 2);
+  assert.equal(srvMod.decodeSyncClientFrame(decodedFrames[0].payload).delta.name, 'Quarterly Report.pdf');
+  const sf = srvMod.decodeSyncServerFrame(decodedFrames[1].payload);
+  assert.equal(sf.eventType, 'WELCOME');
+  assert.equal(sf.activeStreams, 2);
 });
+
+test('gRPC HTTP/2 server, bidi SyncStream, gRPC-Web bridge, and dashboard badge replace WebDAV', async () => {
+  // Verify WebDAV endpoint is removed
+  const davRes = await fetch(`${baseUrl}/webdav/`, { method: 'OPTIONS' });
+  assert.equal(davRes.status, 404);
+
+  // Verify dashboard serves live gRPC header badge & telemetry card without WebDAV references
+  const htmlRes = await fetch(`${baseUrl}/`);
+  assert.equal(htmlRes.status, 200);
+  const html = await htmlRes.text();
+  assert.ok(html.includes('id="grpcHeaderBadge"'));
+  assert.ok(html.includes('/api/grpc/stream'));
+  assert.ok(html.includes('gRPC Bidirectional Sync'));
+  assert.ok(!html.includes('Desktop WebDAV Mount'));
+  assert.ok(!html.includes('/webdav'));
+
+  // Register a test user
+  const reg = await fetch(`${baseUrl}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'grpc_alice', password: 'password-alice-123' })
+  });
+  assert.equal(reg.status, 201);
+  const alice = await reg.json();
+
+  // Start real HTTP/2 h2c gRPC server on an ephemeral port
+  const grpcSrv = await srvMod.startGrpcServer(0);
+  const grpcPort = grpcSrv.address().port;
+  const h2Client = http2.connect(`http://127.0.0.1:${grpcPort}`);
+
+  try {
+    // 1) Unary Ping over HTTP/2 h2c
+    const pingRes = await new Promise((resolve, reject) => {
+      const stream = h2Client.request({
+        ':method': 'POST',
+        ':path': '/pocketdrive.sync.v1.DriveSyncService/Ping',
+        'content-type': 'application/grpc+proto',
+        te: 'trailers'
+      });
+      const chunks = [];
+      let trailers = {};
+      stream.on('data', (c) => chunks.push(c));
+      stream.on('trailers', (t) => { trailers = t; });
+      stream.on('end', () => resolve({ body: Buffer.concat(chunks), trailers }));
+      stream.on('error', reject);
+      stream.end(srvMod.encodeGrpcFrame(srvMod.encodePingRequest({ clientSentMs: Date.now() - 5, clientId: 'test-cli' })));
+    });
+    assert.equal(pingRes.trailers['grpc-status'], '0');
+    const pingFrames = new srvMod.GrpcFrameDecoder().push(pingRes.body);
+    assert.equal(pingFrames.length, 1);
+
+    // 2) Unary GetSyncStatus over HTTP/2 h2c
+    const statusRes = await new Promise((resolve, reject) => {
+      const stream = h2Client.request({
+        ':method': 'POST',
+        ':path': '/pocketdrive.sync.v1.DriveSyncService/GetSyncStatus',
+        'content-type': 'application/grpc+proto',
+        te: 'trailers'
+      });
+      const chunks = [];
+      let trailers = {};
+      stream.on('data', (c) => chunks.push(c));
+      stream.on('trailers', (t) => { trailers = t; });
+      stream.on('end', () => resolve({ body: Buffer.concat(chunks), trailers }));
+      stream.on('error', reject);
+      stream.end();
+    });
+    assert.equal(statusRes.trailers['grpc-status'], '0');
+    assert.ok(new srvMod.GrpcFrameDecoder().push(statusRes.body).length === 1);
+
+    // 3) Unauthenticated SyncStream rejected with grpc-status: 16
+    const unauthHeaders = await new Promise((resolve, reject) => {
+      const stream = h2Client.request({
+        ':method': 'POST',
+        ':path': '/pocketdrive.sync.v1.DriveSyncService/SyncStream',
+        'content-type': 'application/grpc+proto'
+      });
+      stream.on('response', resolve);
+      stream.on('error', reject);
+      stream.resume();
+    });
+    assert.equal(unauthHeaders['grpc-status'], '16');
+
+    // 4) Two concurrent bidirectional streams verify HELLO->WELCOME, UPSERT->ACK, and cross-stream DELTA broadcast
+    const openBidi = (clientId) => {
+      const stream = h2Client.request({
+        ':method': 'POST',
+        ':path': '/pocketdrive.sync.v1.DriveSyncService/SyncStream',
+        'content-type': 'application/grpc+proto',
+        authorization: `Bearer ${alice.token}`,
+        'x-client-id': clientId
+      });
+      const decoder = new srvMod.GrpcFrameDecoder();
+      const received = [];
+      const waiters = [];
+      stream.on('data', (chunk) => {
+        for (const frame of decoder.push(chunk)) {
+          const decoded = srvMod.decodeSyncServerFrame(frame.payload);
+          received.push(decoded);
+          while (waiters.length > 0 && waiters[0].pred(received)) {
+            waiters.shift().resolve();
+          }
+        }
+      });
+      return {
+        stream,
+        received,
+        waitFor: (pred, label) => new Promise((resolve, reject) => {
+          if (pred(received)) return resolve();
+          const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}; got ${JSON.stringify(received)}`)), 3000);
+          waiters.push({
+            pred,
+            resolve: () => { clearTimeout(timer); resolve(); }
+          });
+        })
+      };
+    };
+
+    const peerA = openBidi('peer-a');
+    const peerB = openBidi('peer-b');
+    peerA.stream.write(srvMod.encodeGrpcFrame(srvMod.encodeSyncClientFrame({ clientId: 'peer-a', eventType: 'HELLO' })));
+    peerB.stream.write(srvMod.encodeGrpcFrame(srvMod.encodeSyncClientFrame({ clientId: 'peer-b', eventType: 'HELLO' })));
+
+    await peerA.waitFor((r) => r.some((f) => f.eventType === 'WELCOME'), 'peerA WELCOME');
+    await peerB.waitFor((r) => r.some((f) => f.eventType === 'WELCOME'), 'peerB WELCOME');
+
+    // Check /api/grpc/status reports 2 live streams
+    const liveStatusRes = await fetch(`${baseUrl}/api/grpc/status`);
+    assert.equal(liveStatusRes.status, 200);
+    const liveStatus = await liveStatusRes.json();
+    assert.equal(liveStatus.enabled, true);
+    assert.equal(liveStatus.activeStreams, 2);
+    assert.equal(liveStatus.transport, 'h2c');
+
+    // Peer A sends UPSERT -> Peer A gets ACK, Peer B gets real-time DELTA broadcast
+    peerA.stream.write(
+      srvMod.encodeGrpcFrame(
+        srvMod.encodeSyncClientFrame({
+          clientId: 'peer-a',
+          eventType: 'UPSERT',
+          delta: {
+            id: 'grpc-file-1',
+            name: 'SyncedViaGrpc.md',
+            mimeType: 'text/markdown',
+            sizeBytes: 512
+          }
+        })
+      )
+    );
+    await peerA.waitFor((r) => r.some((f) => f.eventType === 'ACK' && f.delta?.id === 'grpc-file-1'), 'peerA ACK');
+    await peerB.waitFor((r) => r.some((f) => f.eventType === 'DELTA' && f.delta?.name === 'SyncedViaGrpc.md'), 'peerB DELTA');
+
+    // Heartbeat returns HEARTBEAT
+    peerA.stream.write(srvMod.encodeGrpcFrame(srvMod.encodeSyncClientFrame({ clientId: 'peer-a', eventType: 'HEARTBEAT' })));
+    await peerA.waitFor((r) => r.some((f) => f.eventType === 'HEARTBEAT'), 'peerA HEARTBEAT');
+
+    // Clean close sends grpc-status: 0 trailer
+    const closeTrailersA = new Promise((resolve) => peerA.stream.on('trailers', resolve));
+    peerA.stream.end();
+    peerB.stream.end();
+    const tA = await closeTrailersA;
+    assert.equal(tA['grpc-status'], '0');
+
+    // 5) HTTP/1.1 gRPC-Web bridge works identically for Ping & SyncStream
+    const bridgePingRes = await fetch(`${baseUrl}/pocketdrive.sync.v1.DriveSyncService/Ping`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/grpc-web+proto' },
+      body: srvMod.encodeGrpcFrame(srvMod.encodePingRequest({ clientSentMs: Date.now(), clientId: 'web-badge' }))
+    });
+    assert.equal(bridgePingRes.status, 200);
+    assert.ok(String(bridgePingRes.headers.get('content-type')).includes('grpc-web'));
+    const bridgeBytes = Buffer.from(await bridgePingRes.arrayBuffer());
+    const bridgeFrames = new srvMod.GrpcFrameDecoder().push(bridgeBytes);
+    assert.equal(bridgeFrames.length, 2);
+    assert.equal(bridgeFrames[1].flags, 0x80);
+    assert.ok(bridgeFrames[1].payload.toString('utf8').includes('grpc-status: 0'));
+  } finally {
+    h2Client.close();
+    await srvMod.stopGrpcServer();
+  }
+});
+
 
 
 

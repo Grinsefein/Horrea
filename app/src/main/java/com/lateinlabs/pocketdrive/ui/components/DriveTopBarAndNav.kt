@@ -2,8 +2,14 @@ package com.lateinlabs.pocketdrive.ui.components
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -107,6 +113,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.lateinlabs.pocketdrive.data.grpc.GrpcSyncState
 import com.lateinlabs.pocketdrive.data.local.StorageMode
 import com.lateinlabs.pocketdrive.data.local.ViewLayout
 import com.lateinlabs.pocketdrive.ui.DrawerDestination
@@ -134,7 +141,8 @@ fun DriveTopSearchBar(
     onBatchMove: () -> Unit,
     onBatchTrash: () -> Unit,
     onBatchRestore: () -> Unit = {},
-    onBatchDeleteForever: () -> Unit = {}
+    onBatchDeleteForever: () -> Unit = {},
+    onGrpcBadgeClick: () -> Unit = onAccountClick
 ) {
     val strings = LocalAppStrings.current
     val isSelfHosted = uiState.config.activeMode == StorageMode.SELF_HOSTED
@@ -426,6 +434,65 @@ fun DriveTopSearchBar(
                                     contentDescription = "Toggle grid or list view",
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                            }
+                        }
+
+                        if (isSelfHosted && uiState.searchQuery.isEmpty()) {
+                            val grpcState = uiState.grpcStatus.state
+                            val isLive = grpcState == GrpcSyncState.STREAMING || grpcState == GrpcSyncState.CONNECTED
+                            val dotColor = when (grpcState) {
+                                GrpcSyncState.STREAMING -> MaterialTheme.colorScheme.primary
+                                GrpcSyncState.CONNECTED -> MaterialTheme.colorScheme.tertiary
+                                GrpcSyncState.ERROR -> MaterialTheme.colorScheme.error
+                                else -> MaterialTheme.colorScheme.secondary
+                            }
+                            val pulse by rememberInfiniteTransition(label = "top_grpc_pulse").animateFloat(
+                                initialValue = 1f,
+                                targetValue = if (isLive) 1.35f else 1f,
+                                animationSpec = infiniteRepeatable(
+                                    animation = tween(durationMillis = if (grpcState == GrpcSyncState.STREAMING) 850 else 1600),
+                                    repeatMode = RepeatMode.Reverse
+                                ),
+                                label = "top_grpc_dot_scale"
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (isLive) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
+                                else MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable(onClick = onGrpcBadgeClick)
+                                    .testTag("app_grpc_status_badge")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .graphicsLayer {
+                                                scaleX = pulse
+                                                scaleY = pulse
+                                            }
+                                            .clip(CircleShape)
+                                            .background(dotColor)
+                                    )
+                                    Text(
+                                        text = if (uiState.grpcStatus.latencyMs > 0L && isLive) {
+                                            "H2 ${uiState.grpcStatus.latencyMs}ms"
+                                        } else {
+                                            "gRPC"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isLive) MaterialTheme.colorScheme.onPrimaryContainer
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1
+                                    )
+                                }
                             }
                         }
 

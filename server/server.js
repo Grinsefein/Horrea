@@ -7,10 +7,12 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import http2 from 'node:http2';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 const PORT = Number.parseInt(process.env.PORT || '8443', 10);
+const GRPC_PORT = Number.parseInt(process.env.GRPC_PORT || '50051', 10);
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data'));
 const STORAGE_ROOT = path.join(DATA_DIR, 'storage');
 const DB_DIR = path.join(DATA_DIR, 'db');
@@ -745,590 +747,912 @@ function sendCompressedJson(req, res, statusCode, payload) {
 }
 
 // ============================================================
-// Built-in WebDAV endpoint for desktop OS network mounting
-// (/webdav/... — Finder, Windows Explorer, Linux davfs2/rclone).
-// Android uses PocketDrive's native REST + chunked delta-sync API.
+// Built-in gRPC Bidirectional Sync Server (HTTP/2 h2c + Protobuf v3)
+// + HTTP/1.1 gRPC-Web bridge & real-time SSE telemetry for dashboard.
 // ============================================================
-const WEBDAV_PREFIX = '/webdav';
-const WEBDAV_ALLOW = 'OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, MOVE, COPY, PROPFIND, PROPPATCH, LOCK, UNLOCK';
-const WEBDAV_MAX_ITEMS = 2000;
-const WEBDAV_LOCK_TTL_MS = 30 * 60 * 1000;
-const webdavLocks = new Map();
+const GRPC_SERVICE_PREFIX = '/pocketdrive.sync.v1.DriveSyncService';
+const GRPC_METHOD_SYNC_STREAM = `${GRPC_SERVICE_PREFIX}/SyncStream`;
+const GRPC_METHOD_PING = `${GRPC_SERVICE_PREFIX}/Ping`;
+const GRPC_METHOD_STATUS = `${GRPC_SERVICE_PREFIX}/GetSyncStatus`;
+const GRPC_CONTENT_TYPE = 'application/grpc+proto';
+const GRPC_WEB_CONTENT_TYPE = 'application/grpc-web+proto';
 
-const WEBDAV_MIME_BY_EXT = {
-  '.pdf': 'application/pdf',
-  '.txt': 'text/plain; charset=utf-8',
-  '.md': 'text/markdown; charset=utf-8',
-  '.csv': 'text/csv; charset=utf-8',
-  '.json': 'application/json',
-  '.xml': 'application/xml',
-  '.html': 'text/html; charset=utf-8',
-  '.htm': 'text/html; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.js': 'application/javascript',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-  '.svg': 'image/svg+xml',
-  '.mp4': 'video/mp4',
-  '.mov': 'video/quicktime',
-  '.webm': 'video/webm',
-  '.mp3': 'audio/mpeg',
-  '.wav': 'audio/wav',
-  '.flac': 'audio/flac',
-  '.m4a': 'audio/mp4',
-  '.zip': 'application/zip',
-  '.gz': 'application/gzip',
-  '.tar': 'application/x-tar',
-  '.doc': 'application/msword',
-  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  '.xls': 'application/vnd.ms-excel',
-  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  '.ppt': 'application/vnd.ms-powerpoint',
-  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
-};
-
-function webdavGuessMime(name, headerMime) {
-  const cleanHeader = String(headerMime || '').split(';')[0].trim().toLowerCase();
-  if (cleanHeader && cleanHeader !== 'application/octet-stream') return cleanHeader;
-  const ext = path.extname(String(name || '')).toLowerCase();
-  return WEBDAV_MIME_BY_EXT[ext] || 'application/octet-stream';
+function encodeVarint(value) {
+  let n = BigInt.asUintN(64, BigInt(Math.trunc(Number(value))));
+  const bytes = [];
+  while (n >= 0x80n) {
+    bytes.push(Number((n & 0x7fn) | 0x80n));
+    n >>= 7n;
+  }
+  bytes.push(Number(n));
+  return Buffer.from(bytes);
 }
 
-function webdavEscapeXml(value) {
-  return String(value ?? '')
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&apos;');
-}
-
-function webdavEncodeHref(segments, isCollection) {
-  const encoded = segments.map((s) => encodeURIComponent(s)).join('/');
-  if (!encoded) return `${WEBDAV_PREFIX}/`;
-  return isCollection ? `${WEBDAV_PREFIX}/${encoded}/` : `${WEBDAV_PREFIX}/${encoded}`;
-}
-
-function webdavParsePath(rawPathname) {
-  const rel = rawPathname === WEBDAV_PREFIX ? '' : rawPathname.slice(WEBDAV_PREFIX.length);
-  const rawSegments = rel.split('/').filter((s) => s.length > 0);
-  const decoded = [];
-  for (const seg of rawSegments) {
-    let val;
-    try {
-      val = decodeURIComponent(seg);
-    } catch {
-      return null;
+function decodeVarint(buf, offset) {
+  let result = 0n;
+  let shift = 0n;
+  let pos = offset;
+  while (pos < buf.length) {
+    const byte = BigInt(buf[pos++]);
+    result |= (byte & 0x7fn) << shift;
+    if ((byte & 0x80n) === 0n) {
+      return { value: result, offset: pos };
     }
-    if (!val || val === '.' || val === '..' || val.includes('\0') || val.includes('/') || val.includes('\\')) {
-      return null;
+    shift += 7n;
+    if (shift >= 70n) {
+      throw new Error('Malformed protobuf varint');
     }
-    decoded.push(val);
   }
-  return decoded;
+  throw new Error('Truncated protobuf varint');
 }
 
-function webdavExtractDestPath(destHeader) {
-  const raw = String(destHeader || '').trim();
-  if (!raw) return null;
-  let pathname;
-  try {
-    pathname = raw.startsWith('http://') || raw.startsWith('https://')
-      ? new URL(raw).pathname
-      : raw.split('?')[0];
-  } catch {
-    return null;
-  }
-  if (pathname !== WEBDAV_PREFIX && !pathname.startsWith(`${WEBDAV_PREFIX}/`)) {
-    return null;
-  }
-  return webdavParsePath(pathname);
+function encodeTag(fieldNumber, wireType) {
+  return encodeVarint((fieldNumber << 3) | wireType);
 }
 
-function webdavGetChildByName(userId, parentId, name) {
-  if (parentId === null) {
-    return db.prepare(
-      `SELECT * FROM files
-       WHERE user_id = ? AND parent_id IS NULL AND name = ? AND is_trashed = 0 AND is_spam = 0
-       ORDER BY is_folder DESC, updated_at DESC LIMIT 1`
-    ).get(userId, name);
-  }
-  return db.prepare(
-    `SELECT * FROM files
-     WHERE user_id = ? AND parent_id = ? AND name = ? AND is_trashed = 0 AND is_spam = 0
-     ORDER BY is_folder DESC, updated_at DESC LIMIT 1`
-  ).get(userId, parentId, name);
+function encodeString(fieldNumber, value) {
+  const str = String(value ?? '');
+  if (!str) return Buffer.alloc(0);
+  const data = Buffer.from(str, 'utf8');
+  return Buffer.concat([encodeTag(fieldNumber, 2), encodeVarint(data.length), data]);
 }
 
-function webdavListChildren(userId, parentId) {
-  if (parentId === null) {
-    return db.prepare(
-      `SELECT * FROM files
-       WHERE user_id = ? AND parent_id IS NULL AND is_trashed = 0 AND is_spam = 0
-       ORDER BY is_folder DESC, name COLLATE NOCASE ASC`
-    ).all(userId);
-  }
-  return db.prepare(
-    `SELECT * FROM files
-     WHERE user_id = ? AND parent_id = ? AND is_trashed = 0 AND is_spam = 0
-     ORDER BY is_folder DESC, name COLLATE NOCASE ASC`
-  ).all(userId, parentId);
+function encodeInt64(fieldNumber, value) {
+  const num = Number(value || 0);
+  if (!Number.isFinite(num) || num === 0) return Buffer.alloc(0);
+  return Buffer.concat([encodeTag(fieldNumber, 0), encodeVarint(Math.trunc(num))]);
 }
 
-function webdavResolvePath(userId, segments) {
-  if (segments.length === 0) return { item: null, isRoot: true };
-  let parentId = null;
-  let current;
-  for (let i = 0; i < segments.length; i++) {
-    current = webdavGetChildByName(userId, parentId, segments[i]);
-    if (!current) return null;
-    if (i < segments.length - 1 && current.is_folder !== 1) return null;
-    parentId = current.id;
-  }
-  return { item: current, isRoot: false };
+function encodeBool(fieldNumber, value) {
+  if (!value) return Buffer.alloc(0);
+  return Buffer.concat([encodeTag(fieldNumber, 0), encodeVarint(1)]);
 }
 
-function webdavBuildPropXml(href, displayName, item) {
-  const isCollection = item === null || item.is_folder === 1;
-  const createdMs = Number(item?.created_at || Date.now());
-  const updatedMs = Number(item?.updated_at || Date.now());
-  const etag = item ? `W/"${item.id}-v${item.version}-${item.size_bytes}"` : `W/"root-${updatedMs}"`;
-  const sizeProps = isCollection
-    ? ''
-    : `<D:getcontentlength>${Math.max(0, Number(item?.size_bytes) || 0)}</D:getcontentlength>` +
-      `<D:getcontenttype>${webdavEscapeXml(item?.mime_type || 'application/octet-stream')}</D:getcontenttype>`;
-  return (
-    `<D:response>` +
-      `<D:href>${webdavEscapeXml(href)}</D:href>` +
-      `<D:propstat>` +
-        `<D:prop>` +
-          `<D:displayname>${webdavEscapeXml(displayName)}</D:displayname>` +
-          `<D:resourcetype>${isCollection ? '<D:collection/>' : ''}</D:resourcetype>` +
-          `<D:creationdate>${new Date(createdMs).toISOString()}</D:creationdate>` +
-          `<D:getlastmodified>${new Date(updatedMs).toUTCString()}</D:getlastmodified>` +
-          `<D:getetag>${webdavEscapeXml(etag)}</D:getetag>` +
-          sizeProps +
-          `<D:supportedlock>` +
-            `<D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry>` +
-          `</D:supportedlock>` +
-        `</D:prop>` +
-        `<D:status>HTTP/1.1 200 OK</D:status>` +
-      `</D:propstat>` +
-    `</D:response>`
-  );
+function encodeMessage(fieldNumber, payload) {
+  if (payload.length === 0) return Buffer.alloc(0);
+  return Buffer.concat([encodeTag(fieldNumber, 2), encodeVarint(payload.length), payload]);
 }
 
-function webdavAuthenticate(req) {
-  const authHeader = String(req.headers.authorization || '').trim();
-  if (!authHeader) return null;
-  if (authHeader.startsWith('Bearer ')) {
-    const session = verifySessionToken(authHeader.slice(7).trim());
-    if (!session) return null;
-    const row = stmts.getUserById.get(session.sub);
-    if (!row) return null;
-    return { id: row.id, username: row.username, role: row.role, quota_bytes: Number(row.quota_bytes) || DEFAULT_QUOTA_BYTES };
+function skipField(buf, offset, wireType) {
+  if (wireType === 0) return decodeVarint(buf, offset).offset;
+  if (wireType === 1) return offset + 8;
+  if (wireType === 2) {
+    const len = decodeVarint(buf, offset);
+    return len.offset + Number(len.value);
   }
-  if (authHeader.startsWith('Basic ')) {
-    let decoded;
-    try {
-      decoded = Buffer.from(authHeader.slice(6).trim(), 'base64').toString('utf8');
-    } catch {
-      return null;
+  if (wireType === 5) return offset + 4;
+  throw new Error(`Unsupported protobuf wire type: ${wireType}`);
+}
+
+function encodeFileDelta(delta) {
+  if (!delta) return Buffer.alloc(0);
+  return Buffer.concat([
+    encodeString(1, delta.id),
+    encodeString(2, delta.parentId),
+    encodeString(3, delta.name),
+    encodeBool(4, delta.isFolder),
+    encodeString(5, delta.mimeType),
+    encodeInt64(6, delta.sizeBytes),
+    encodeInt64(7, delta.version),
+    encodeBool(8, delta.isTrashed),
+    encodeBool(9, delta.isStarred),
+    encodeInt64(10, delta.updatedAtMs)
+  ]);
+}
+
+function decodeFileDelta(buf) {
+  const out = {
+    id: '',
+    parentId: '',
+    name: '',
+    isFolder: false,
+    mimeType: '',
+    sizeBytes: 0,
+    version: 0,
+    isTrashed: false,
+    isStarred: false,
+    updatedAtMs: 0
+  };
+  let pos = 0;
+  while (pos < buf.length) {
+    const tag = decodeVarint(buf, pos);
+    pos = tag.offset;
+    const fieldNumber = Number(tag.value >> 3n);
+    const wireType = Number(tag.value & 7n);
+    switch (fieldNumber) {
+      case 1:
+      case 2:
+      case 3:
+      case 5: {
+        const len = decodeVarint(buf, pos);
+        const end = len.offset + Number(len.value);
+        const val = buf.subarray(len.offset, end).toString('utf8');
+        pos = end;
+        if (fieldNumber === 1) out.id = val;
+        else if (fieldNumber === 2) out.parentId = val;
+        else if (fieldNumber === 3) out.name = val;
+        else out.mimeType = val;
+        break;
+      }
+      case 4:
+      case 6:
+      case 7:
+      case 8:
+      case 9:
+      case 10: {
+        const v = decodeVarint(buf, pos);
+        pos = v.offset;
+        if (fieldNumber === 4) out.isFolder = v.value !== 0n;
+        else if (fieldNumber === 6) out.sizeBytes = Number(v.value);
+        else if (fieldNumber === 7) out.version = Number(v.value);
+        else if (fieldNumber === 8) out.isTrashed = v.value !== 0n;
+        else if (fieldNumber === 9) out.isStarred = v.value !== 0n;
+        else out.updatedAtMs = Number(v.value);
+        break;
+      }
+      default:
+        pos = skipField(buf, pos, wireType);
     }
-    const colon = decoded.indexOf(':');
-    if (colon <= 0) return null;
-    const username = decoded.slice(0, colon).trim().toLowerCase();
-    const password = decoded.slice(colon + 1);
-    if (!username || !password) return null;
-    const row = stmts.getUserByUsername.get(username);
-    if (!row || !row.password_hash || !verifyPassword(password, row.password_hash)) return null;
-    return { id: row.id, username: row.username, role: row.role, quota_bytes: Number(row.quota_bytes) || DEFAULT_QUOTA_BYTES };
   }
-  return null;
+  return out;
 }
 
-function webdavDrainStream(req) {
-  return new Promise((resolve) => {
-    if (req.readableEnded) return resolve();
-    req.resume();
-    req.on('end', resolve);
-    req.on('error', resolve);
+function encodeSyncClientFrame(frame) {
+  return Buffer.concat([
+    encodeString(1, frame.clientId),
+    encodeInt64(2, frame.sinceCursor),
+    encodeInt64(3, frame.sentAtMs),
+    encodeString(4, frame.eventType),
+    frame.delta ? encodeMessage(5, encodeFileDelta(frame.delta)) : Buffer.alloc(0)
+  ]);
+}
+
+function decodeSyncClientFrame(buf) {
+  const out = { clientId: '', sinceCursor: 0, sentAtMs: 0, eventType: '', delta: null };
+  let pos = 0;
+  while (pos < buf.length) {
+    const tag = decodeVarint(buf, pos);
+    pos = tag.offset;
+    const fieldNumber = Number(tag.value >> 3n);
+    const wireType = Number(tag.value & 7n);
+    switch (fieldNumber) {
+      case 1:
+      case 4: {
+        const len = decodeVarint(buf, pos);
+        const end = len.offset + Number(len.value);
+        const val = buf.subarray(len.offset, end).toString('utf8');
+        pos = end;
+        if (fieldNumber === 1) out.clientId = val;
+        else out.eventType = val;
+        break;
+      }
+      case 2:
+      case 3: {
+        const v = decodeVarint(buf, pos);
+        pos = v.offset;
+        if (fieldNumber === 2) out.sinceCursor = Number(v.value);
+        else out.sentAtMs = Number(v.value);
+        break;
+      }
+      case 5: {
+        const len = decodeVarint(buf, pos);
+        const end = len.offset + Number(len.value);
+        out.delta = decodeFileDelta(buf.subarray(len.offset, end));
+        pos = end;
+        break;
+      }
+      default:
+        pos = skipField(buf, pos, wireType);
+    }
+  }
+  return out;
+}
+
+function encodeSyncServerFrame(frame) {
+  return Buffer.concat([
+    encodeInt64(1, frame.serverCursor),
+    encodeInt64(2, frame.sentAtMs),
+    encodeString(3, frame.eventType),
+    encodeInt64(4, frame.activeStreams),
+    frame.delta ? encodeMessage(5, encodeFileDelta(frame.delta)) : Buffer.alloc(0),
+    encodeString(6, frame.message)
+  ]);
+}
+
+function decodeSyncServerFrame(buf) {
+  const out = { serverCursor: 0, sentAtMs: 0, eventType: '', activeStreams: 0, delta: null, message: '' };
+  let pos = 0;
+  while (pos < buf.length) {
+    const tag = decodeVarint(buf, pos);
+    pos = tag.offset;
+    const fieldNumber = Number(tag.value >> 3n);
+    const wireType = Number(tag.value & 7n);
+    switch (fieldNumber) {
+      case 1:
+      case 2:
+      case 4: {
+        const v = decodeVarint(buf, pos);
+        pos = v.offset;
+        if (fieldNumber === 1) out.serverCursor = Number(v.value);
+        else if (fieldNumber === 2) out.sentAtMs = Number(v.value);
+        else out.activeStreams = Number(v.value);
+        break;
+      }
+      case 3:
+      case 6: {
+        const len = decodeVarint(buf, pos);
+        const end = len.offset + Number(len.value);
+        const val = buf.subarray(len.offset, end).toString('utf8');
+        pos = end;
+        if (fieldNumber === 3) out.eventType = val;
+        else out.message = val;
+        break;
+      }
+      case 5: {
+        const len = decodeVarint(buf, pos);
+        const end = len.offset + Number(len.value);
+        out.delta = decodeFileDelta(buf.subarray(len.offset, end));
+        pos = end;
+        break;
+      }
+      default:
+        pos = skipField(buf, pos, wireType);
+    }
+  }
+  return out;
+}
+
+function encodePingRequest(req) {
+  return Buffer.concat([
+    encodeInt64(1, req.clientSentMs),
+    encodeString(2, req.clientId)
+  ]);
+}
+
+function decodePingRequest(buf) {
+  const out = { clientSentMs: 0, clientId: '' };
+  let pos = 0;
+  while (pos < buf.length) {
+    const tag = decodeVarint(buf, pos);
+    pos = tag.offset;
+    const fieldNumber = Number(tag.value >> 3n);
+    const wireType = Number(tag.value & 7n);
+    if (fieldNumber === 1) {
+      const v = decodeVarint(buf, pos);
+      pos = v.offset;
+      out.clientSentMs = Number(v.value);
+    } else if (fieldNumber === 2) {
+      const len = decodeVarint(buf, pos);
+      const end = len.offset + Number(len.value);
+      out.clientId = buf.subarray(len.offset, end).toString('utf8');
+      pos = end;
+    } else {
+      pos = skipField(buf, pos, wireType);
+    }
+  }
+  return out;
+}
+
+function encodePingResponse(res) {
+  return Buffer.concat([
+    encodeInt64(1, res.clientSentMs),
+    encodeInt64(2, res.serverTimeMs),
+    encodeInt64(3, res.activeStreams),
+    encodeString(4, res.protocol),
+    encodeInt64(5, res.latestCursor)
+  ]);
+}
+
+function encodeStatusResponse(st) {
+  return Buffer.concat([
+    encodeString(1, st.state),
+    encodeInt64(2, st.activeStreams),
+    encodeInt64(3, st.connectedClients),
+    encodeInt64(4, st.totalFramesIn),
+    encodeInt64(5, st.totalFramesOut),
+    encodeInt64(6, st.latestCursor),
+    encodeInt64(7, st.lastEventAtMs),
+    encodeInt64(8, st.grpcPort),
+    encodeString(9, st.protocol),
+    encodeInt64(10, st.uptimeSec)
+  ]);
+}
+
+function encodeGrpcFrame(payload, flags = 0) {
+  const header = Buffer.allocUnsafe(5);
+  header.writeUInt8(flags & 0xff, 0);
+  header.writeUInt32BE(payload.length, 1);
+  return Buffer.concat([header, payload]);
+}
+
+function encodeGrpcWebTrailersFrame(grpcStatus = 0, grpcMessage = '') {
+  const lines = [`grpc-status: ${grpcStatus}`];
+  if (grpcMessage) lines.push(`grpc-message: ${encodeURIComponent(grpcMessage)}`);
+  const body = Buffer.from(lines.join('\r\n') + '\r\n', 'utf8');
+  return encodeGrpcFrame(body, 0x80);
+}
+
+class GrpcFrameDecoder {
+  constructor() {
+    this.buffer = Buffer.alloc(0);
+  }
+  push(chunk) {
+    this.buffer = this.buffer.length === 0 ? Buffer.from(chunk) : Buffer.concat([this.buffer, chunk]);
+    const frames = [];
+    while (this.buffer.length >= 5) {
+      const flags = this.buffer.readUInt8(0);
+      const length = this.buffer.readUInt32BE(1);
+      if (this.buffer.length < 5 + length) break;
+      const payload = Buffer.from(this.buffer.subarray(5, 5 + length));
+      this.buffer = this.buffer.subarray(5 + length);
+      frames.push({ flags, payload });
+    }
+    return frames;
+  }
+}
+
+const activeGrpcStreams = new Map();
+const grpcSseListeners = new Map();
+let grpcServer = null;
+let boundGrpcPort = GRPC_PORT;
+let grpcTotalFramesIn = 0;
+let grpcTotalFramesOut = 0;
+let grpcTotalSyncEvents = 0;
+let grpcLatestCursor = 0;
+let grpcLastEventAtMs = 0;
+let grpcLatencySumMs = 0;
+let grpcLatencySamples = 0;
+let grpcBroadcastDebounceTimer = null;
+
+function sanitizeDeltaName(name) {
+  const raw = String(name || 'Untitled').replace(/[\r\n\0/\\]/g, '_').trim();
+  return !raw || raw === '.' || raw === '..' ? 'Untitled' : raw.slice(0, 200);
+}
+
+function getGrpcStatusSnapshot() {
+  const userIds = new Set();
+  for (const peer of activeGrpcStreams.values()) userIds.add(peer.userId);
+  const now = Date.now();
+  const isStreaming = activeGrpcStreams.size > 0;
+  const recentlyActive = grpcLastEventAtMs > 0 && now - grpcLastEventAtMs < 5_000;
+  const state = !grpcServer
+    ? 'ready'
+    : isStreaming
+      ? recentlyActive
+        ? 'streaming'
+        : 'connected'
+      : 'idle';
+
+  return {
+    enabled: true,
+    state,
+    grpcPort: boundGrpcPort,
+    endpoint: `grpc://0.0.0.0:${boundGrpcPort}`,
+    protocol: 'gRPC/HTTP2',
+    transport: grpcServer ? 'h2c' : 'grpc-web-bridge',
+    activeStreams: activeGrpcStreams.size,
+    connectedClients: userIds.size,
+    totalFramesIn: grpcTotalFramesIn,
+    totalFramesOut: grpcTotalFramesOut,
+    totalSyncEvents: grpcTotalSyncEvents,
+    latestCursor: grpcLatestCursor,
+    lastEventAtMs: grpcLastEventAtMs,
+    avgLatencyMs: grpcLatencySamples > 0 ? Math.round((grpcLatencySumMs / grpcLatencySamples) * 10) / 10 : 0,
+    uptimeSec: Math.round(process.uptime())
+  };
+}
+
+function notifyGrpcDashboardListeners(immediate = false) {
+  const flush = () => {
+    grpcBroadcastDebounceTimer = null;
+    const payload = `event: grpc-status\ndata: ${JSON.stringify(getGrpcStatusSnapshot())}\n\n`;
+    for (const [id, listener] of grpcSseListeners.entries()) {
+      try {
+        if (!listener.res.writableEnded) listener.res.write(payload);
+        else grpcSseListeners.delete(id);
+      } catch {
+        grpcSseListeners.delete(id);
+      }
+    }
+  };
+  if (immediate) {
+    if (grpcBroadcastDebounceTimer) {
+      clearTimeout(grpcBroadcastDebounceTimer);
+      grpcBroadcastDebounceTimer = null;
+    }
+    flush();
+    return;
+  }
+  if (!grpcBroadcastDebounceTimer) {
+    grpcBroadcastDebounceTimer = setTimeout(flush, 80);
+  }
+}
+
+function recordGrpcLatency(clientSentMs) {
+  if (clientSentMs > 0) {
+    const rtt = Math.max(0, Date.now() - clientSentMs);
+    if (rtt < 60_000) {
+      grpcLatencySumMs += rtt;
+      grpcLatencySamples += 1;
+    }
+  }
+}
+
+function nextGrpcCursor(ts = Date.now()) {
+  grpcLatestCursor = Math.max(grpcLatestCursor + 1, ts);
+  grpcLastEventAtMs = Date.now();
+  return grpcLatestCursor;
+}
+
+function rowToGrpcDelta(row) {
+  return {
+    id: String(row.id || ''),
+    parentId: row.parent_id ? String(row.parent_id) : '',
+    name: String(row.name || ''),
+    isFolder: Number(row.is_folder) === 1,
+    mimeType: String(row.mime_type || 'application/octet-stream'),
+    sizeBytes: Math.max(0, Number(row.size_bytes) || 0),
+    version: Number(row.version) || 1,
+    isTrashed: Number(row.is_trashed) === 1,
+    isStarred: Number(row.is_starred) === 1,
+    updatedAtMs: Number(row.updated_at) || 0
+  };
+}
+
+function broadcastGrpcDelta(userId, delta, excludeStreamId) {
+  const cursor = nextGrpcCursor(delta.updatedAtMs || Date.now());
+  grpcTotalSyncEvents += 1;
+  const payload = encodeSyncServerFrame({
+    serverCursor: cursor,
+    sentAtMs: Date.now(),
+    eventType: 'DELTA',
+    activeStreams: activeGrpcStreams.size,
+    delta,
+    message: 'SYNC_BROADCAST'
+  });
+  for (const peer of activeGrpcStreams.values()) {
+    if (peer.userId === userId && peer.streamId !== excludeStreamId) {
+      try {
+        peer.send(payload);
+        grpcTotalFramesOut += 1;
+      } catch {
+        activeGrpcStreams.delete(peer.streamId);
+      }
+    }
+  }
+  notifyGrpcDashboardListeners();
+}
+
+function listGrpcDeltasSince(userId, sinceCursor) {
+  const rows = db.prepare(
+    `SELECT id, parent_id, name, is_folder, mime_type, size_bytes, version, is_trashed, is_starred, updated_at
+     FROM files
+     WHERE user_id = ? AND updated_at > ?
+     ORDER BY updated_at ASC
+     LIMIT 500`
+  ).all(userId, Math.max(0, sinceCursor));
+  return rows.map(rowToGrpcDelta);
+}
+
+function applyGrpcClientDelta(userId, eventType, delta) {
+  const now = Date.now();
+  const id = delta.id || crypto.randomUUID();
+  const existing = stmts.getFileByIdUser.get(id, userId);
+  const safeName = sanitizeDeltaName(delta.name || existing?.name || 'Untitled');
+  const parentId = delta.parentId ? delta.parentId : null;
+
+  if (eventType === 'DELETE') {
+    if (existing) {
+      db.prepare(
+        `UPDATE files SET is_trashed = 1, trashed_at = COALESCE(trashed_at, ?), version = version + 1, updated_at = ?
+         WHERE id = ? AND user_id = ?`
+      ).run(now, now, id, userId);
+      invalidateQuotaCache(userId);
+      const updated = stmts.getFileByIdUser.get(id, userId);
+      return updated ? rowToGrpcDelta(updated) : { ...delta, id, isTrashed: true, updatedAtMs: now };
+    }
+    return { ...delta, id, isTrashed: true, updatedAtMs: now };
+  }
+
+  if (existing) {
+    db.prepare(
+      `UPDATE files
+       SET name = ?, parent_id = ?, is_starred = ?, is_trashed = ?, version = version + 1, updated_at = ?
+       WHERE id = ? AND user_id = ?`
+    ).run(safeName, parentId, delta.isStarred ? 1 : 0, delta.isTrashed ? 1 : 0, now, id, userId);
+  } else {
+    db.prepare(
+      `INSERT INTO files (id, user_id, parent_id, name, is_folder, mime_type, size_bytes, storage_key, is_starred, is_trashed, version, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 1, ?, ?)`
+    ).run(
+      id,
+      userId,
+      parentId,
+      safeName,
+      delta.isFolder ? 1 : 0,
+      delta.mimeType || (delta.isFolder ? 'inode/directory' : 'application/octet-stream'),
+      Math.max(0, delta.sizeBytes || 0),
+      delta.isStarred ? 1 : 0,
+      delta.isTrashed ? 1 : 0,
+      now,
+      now
+    );
+  }
+  invalidateQuotaCache(userId);
+  const saved = stmts.getFileByIdUser.get(id, userId);
+  return saved ? rowToGrpcDelta(saved) : { ...delta, id, name: safeName, updatedAtMs: now };
+}
+
+function verifyGrpcBearer(authHeader) {
+  const raw = Array.isArray(authHeader) ? authHeader[0] : String(authHeader || '');
+  if (!raw.startsWith('Bearer ')) return null;
+  const session = verifySessionToken(raw.slice(7).trim());
+  return session?.sub || null;
+}
+
+function processGrpcClientFrame(userId, streamId, payload, send) {
+  const frame = decodeSyncClientFrame(payload);
+  grpcTotalFramesIn += 1;
+  recordGrpcLatency(frame.sentAtMs);
+  const eventType = String(frame.eventType || 'HEARTBEAT').toUpperCase();
+
+  if (eventType === 'HELLO') {
+    const cursor = nextGrpcCursor();
+    send(encodeSyncServerFrame({
+      serverCursor: cursor,
+      sentAtMs: Date.now(),
+      eventType: 'WELCOME',
+      activeStreams: activeGrpcStreams.size,
+      message: 'gRPC bidirectional sync ready'
+    }));
+    grpcTotalFramesOut += 1;
+    const missed = listGrpcDeltasSince(userId, frame.sinceCursor);
+    for (const delta of missed) {
+      send(encodeSyncServerFrame({
+        serverCursor: Math.max(cursor, delta.updatedAtMs),
+        sentAtMs: Date.now(),
+        eventType: 'DELTA',
+        activeStreams: activeGrpcStreams.size,
+        delta,
+        message: 'REPLAY'
+      }));
+      grpcTotalFramesOut += 1;
+    }
+    notifyGrpcDashboardListeners(true);
+    return;
+  }
+
+  if (eventType === 'HEARTBEAT' || eventType === 'PING') {
+    send(encodeSyncServerFrame({
+      serverCursor: grpcLatestCursor || Date.now(),
+      sentAtMs: Date.now(),
+      eventType: eventType === 'PING' ? 'PONG' : 'HEARTBEAT',
+      activeStreams: activeGrpcStreams.size,
+      message: 'OK'
+    }));
+    grpcTotalFramesOut += 1;
+    grpcLastEventAtMs = Date.now();
+    notifyGrpcDashboardListeners();
+    return;
+  }
+
+  if ((eventType === 'UPSERT' || eventType === 'DELETE') && frame.delta) {
+    const saved = applyGrpcClientDelta(userId, eventType, frame.delta);
+    const cursor = nextGrpcCursor(saved.updatedAtMs);
+    grpcTotalSyncEvents += 1;
+    send(encodeSyncServerFrame({
+      serverCursor: cursor,
+      sentAtMs: Date.now(),
+      eventType: 'ACK',
+      activeStreams: activeGrpcStreams.size,
+      delta: saved,
+      message: 'APPLIED'
+    }));
+    grpcTotalFramesOut += 1;
+    broadcastGrpcDelta(userId, saved, streamId);
+  }
+}
+
+function startGrpcServer(port = boundGrpcPort) {
+  if (grpcServer) return Promise.resolve(grpcServer);
+  return new Promise((resolve, reject) => {
+    const server = http2.createServer();
+    server.on('stream', (stream, headers) => {
+      const methodPath = String(headers[':path'] || '');
+      const contentType = String(headers['content-type'] || '');
+      const isGrpcWeb = contentType.includes('grpc-web');
+      const replyContentType = isGrpcWeb ? GRPC_WEB_CONTENT_TYPE : GRPC_CONTENT_TYPE;
+
+      const sendTrailers = (status, message = '') => {
+        if (stream.closed || stream.destroyed) return;
+        if (isGrpcWeb) {
+          stream.write(encodeGrpcWebTrailersFrame(status, message));
+          stream.end();
+        } else {
+          const trailers = { 'grpc-status': String(status) };
+          if (message) trailers['grpc-message'] = encodeURIComponent(message);
+          pendingTrailers = trailers;
+          stream.end();
+        }
+      };
+
+      let pendingTrailers = { 'grpc-status': '0' };
+      if (!isGrpcWeb) {
+        stream.on('wantTrailers', () => {
+          if (!stream.closed && !stream.destroyed) {
+            stream.sendTrailers(pendingTrailers);
+          }
+        });
+      }
+
+      if (methodPath === GRPC_METHOD_PING) {
+        const decoder = new GrpcFrameDecoder();
+        stream.respond({ ':status': 200, 'content-type': replyContentType }, isGrpcWeb ? undefined : { waitForTrailers: true });
+        stream.on('data', (chunk) => {
+          for (const frame of decoder.push(chunk)) {
+            grpcTotalFramesIn += 1;
+            const req = decodePingRequest(frame.payload);
+            recordGrpcLatency(req.clientSentMs);
+            const resPayload = encodePingResponse({
+              clientSentMs: req.clientSentMs,
+              serverTimeMs: Date.now(),
+              activeStreams: activeGrpcStreams.size,
+              protocol: 'gRPC/HTTP2',
+              latestCursor: grpcLatestCursor
+            });
+            stream.write(encodeGrpcFrame(resPayload));
+            grpcTotalFramesOut += 1;
+          }
+        });
+        stream.on('end', () => sendTrailers(0));
+        return;
+      }
+
+      if (methodPath === GRPC_METHOD_STATUS) {
+        stream.respond({ ':status': 200, 'content-type': replyContentType }, isGrpcWeb ? undefined : { waitForTrailers: true });
+        stream.on('data', () => {});
+        stream.on('end', () => {
+          const st = getGrpcStatusSnapshot();
+          stream.write(encodeGrpcFrame(encodeStatusResponse({
+            state: st.state,
+            activeStreams: st.activeStreams,
+            connectedClients: st.connectedClients,
+            totalFramesIn: st.totalFramesIn,
+            totalFramesOut: st.totalFramesOut,
+            latestCursor: st.latestCursor,
+            lastEventAtMs: st.lastEventAtMs,
+            grpcPort: st.grpcPort,
+            protocol: st.protocol,
+            uptimeSec: st.uptimeSec
+          })));
+          grpcTotalFramesOut += 1;
+          sendTrailers(0);
+        });
+        return;
+      }
+
+      if (methodPath === GRPC_METHOD_SYNC_STREAM) {
+        const userId = verifyGrpcBearer(headers.authorization);
+        if (!userId) {
+          stream.respond({
+            ':status': 200,
+            'content-type': replyContentType,
+            'grpc-status': '16',
+            'grpc-message': 'Authentication%20required'
+          });
+          stream.end();
+          return;
+        }
+
+        const streamId = crypto.randomUUID();
+        const clientId = String(headers['x-client-id'] || streamId.slice(0, 8));
+        const sendPayload = (payload) => {
+          if (!stream.closed && !stream.destroyed) {
+            stream.write(encodeGrpcFrame(payload));
+          }
+        };
+
+        stream.respond({
+          ':status': 200,
+          'content-type': replyContentType,
+          'x-pocketdrive-protocol': 'grpc-h2-bidi'
+        }, isGrpcWeb ? undefined : { waitForTrailers: true });
+
+        activeGrpcStreams.set(streamId, {
+          streamId,
+          userId,
+          clientId,
+          send: sendPayload,
+          close: () => {
+            if (!stream.closed) stream.close();
+          }
+        });
+        notifyGrpcDashboardListeners(true);
+
+        const decoder = new GrpcFrameDecoder();
+        stream.on('data', (chunk) => {
+          try {
+            for (const frame of decoder.push(chunk)) {
+              processGrpcClientFrame(userId, streamId, frame.payload, sendPayload);
+            }
+          } catch (err) {
+            sendPayload(encodeSyncServerFrame({
+              serverCursor: grpcLatestCursor,
+              sentAtMs: Date.now(),
+              eventType: 'ERROR',
+              activeStreams: activeGrpcStreams.size,
+              message: err?.message || 'Malformed gRPC frame'
+            }));
+          }
+        });
+
+        const cleanup = () => {
+          if (activeGrpcStreams.delete(streamId)) {
+            notifyGrpcDashboardListeners(true);
+          }
+        };
+        stream.on('close', cleanup);
+        stream.on('error', cleanup);
+        stream.on('end', () => sendTrailers(0));
+        return;
+      }
+
+      stream.respond({
+        ':status': 200,
+        'content-type': replyContentType,
+        'grpc-status': '12',
+        'grpc-message': 'Method%20not%20implemented'
+      });
+      stream.end();
+    });
+
+    server.on('error', reject);
+    server.listen(port, '0.0.0.0', () => {
+      const addr = server.address();
+      if (addr && typeof addr === 'object') boundGrpcPort = addr.port;
+      grpcServer = server;
+      notifyGrpcDashboardListeners(true);
+      resolve(server);
+    });
   });
 }
 
-function webdavMeasureTreeBytes(userId, item) {
-  if (item.is_folder !== 1) return Math.max(0, Number(item.size_bytes) || 0);
-  let total = 0;
-  for (const child of webdavListChildren(userId, item.id)) {
-    total += webdavMeasureTreeBytes(userId, child);
+function stopGrpcServer() {
+  if (!grpcServer) return Promise.resolve();
+  for (const peer of activeGrpcStreams.values()) {
+    try { peer.close(); } catch {}
   }
-  return total;
+  activeGrpcStreams.clear();
+  for (const listener of grpcSseListeners.values()) {
+    try { listener.res.end(); } catch {}
+  }
+  grpcSseListeners.clear();
+  const srv = grpcServer;
+  grpcServer = null;
+  return new Promise((resolve) => srv.close(() => resolve()));
 }
 
-async function webdavCopyTree(userId, src, destParentId, destName, now) {
-  const newId = crypto.randomUUID();
-  if (src.is_folder === 1) {
-    db.prepare(
-      `INSERT INTO files (id, user_id, parent_id, name, is_folder, mime_type, size_bytes, storage_key, version, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 1, 'inode/directory', 0, NULL, 1, ?, ?)`
-    ).run(newId, userId, destParentId, destName, now, now);
-    for (const child of webdavListChildren(userId, src.id)) {
-      await webdavCopyTree(userId, child, newId, child.name, now);
-    }
-  } else {
-    let newStorageKey = null;
-    if (src.storage_key) {
-      const srcPath = await resolveUserStoragePath(userId, src.storage_key);
-      const ext = path.extname(destName).slice(0, 12).replace(/[^a-zA-Z0-9.]/g, '');
-      newStorageKey = `${newId}${ext}`;
-      const destPath = await resolveUserStoragePath(userId, newStorageKey);
-      await fsp.copyFile(srcPath, destPath);
-    }
-    db.prepare(
-      `INSERT INTO files (id, user_id, parent_id, name, is_folder, mime_type, size_bytes, storage_key, version, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 0, ?, ?, ?, 1, ?, ?)`
-    ).run(newId, userId, destParentId, destName, src.mime_type, src.size_bytes, newStorageKey, now, now);
-  }
+function readRawGrpcBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
 }
 
-async function handleWebDavRequest(req, res) {
-  res.setHeader('DAV', '1, 2');
-  res.setHeader('MS-Author-Via', 'DAV');
-  res.setHeader('X-PocketDrive-Protocol', 'webdav-desktop-mount');
+// Real-time JSON snapshot for dashboard header badge & Android clients
+app.get('/api/grpc/status', (_req, res) => {
+  res.json(getGrpcStatusSnapshot());
+});
 
-  const method = String(req.method || '').toUpperCase();
-  if (method === 'OPTIONS') {
-    res.setHeader('Allow', WEBDAV_ALLOW);
-    res.setHeader('Content-Length', '0');
-    res.status(200).end();
+// Server-Sent Events pushing real-time gRPC telemetry to the dashboard header badge
+app.get('/api/grpc/stream', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+  const id = crypto.randomUUID();
+  grpcSseListeners.set(id, { id, res });
+  res.write(`event: grpc-status\ndata: ${JSON.stringify(getGrpcStatusSnapshot())}\n\n`);
+
+  const keepAlive = setInterval(() => {
+    if (res.writableEnded) {
+      clearInterval(keepAlive);
+      grpcSseListeners.delete(id);
+      return;
+    }
+    res.write(`: heartbeat ${Date.now()}\n\n`);
+  }, 5_000);
+  keepAlive.unref();
+
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    grpcSseListeners.delete(id);
+  });
+});
+
+// HTTP/1.1 gRPC-Web bridge so proxies without h2c can speak identical binary protobuf frames
+app.use((req, res, next) => {
+  if (!req.path.startsWith(`${GRPC_SERVICE_PREFIX}/`)) return next();
+  if (req.method !== 'POST') {
+    res.status(405).send('gRPC endpoints require POST');
     return;
   }
 
-  const user = webdavAuthenticate(req);
-  if (!user) {
-    res.setHeader('WWW-Authenticate', 'Basic realm="PocketDrive WebDAV", charset="UTF-8"');
-    res.status(401).send('Authentication required for PocketDrive WebDAV mount.');
-    return;
-  }
+  (async () => {
+    const body = await readRawGrpcBody(req);
+    const decoder = new GrpcFrameDecoder();
+    const frames = decoder.push(body);
+    res.setHeader('Content-Type', GRPC_WEB_CONTENT_TYPE);
+    res.setHeader('X-PocketDrive-Protocol', 'grpc-web-bridge');
 
-  const segments = webdavParsePath(req.path);
-  if (segments === null) {
-    res.status(400).send('Invalid WebDAV path.');
-    return;
-  }
-
-  const now = Date.now();
-  for (const [k, v] of webdavLocks.entries()) {
-    if (v.expiresAt < now) webdavLocks.delete(k);
-  }
-
-  if (method === 'PROPFIND') {
-    await webdavDrainStream(req);
-    const resolved = webdavResolvePath(user.id, segments);
-    if (!resolved) {
-      res.status(404).send('Not Found');
-      return;
-    }
-    const rawDepth = String(req.headers.depth ?? '1').trim().toLowerCase();
-    const depth = rawDepth === '0' ? 0 : rawDepth === 'infinity' ? 99 : 1;
-    const responses = [];
-    const appendTree = (item, segs, remainingDepth) => {
-      if (responses.length >= WEBDAV_MAX_ITEMS) return;
-      const isCol = item === null || item.is_folder === 1;
-      responses.push(webdavBuildPropXml(webdavEncodeHref(segs, isCol), item ? item.name : 'PocketDrive', item));
-      if (isCol && remainingDepth > 0) {
-        for (const child of webdavListChildren(user.id, item ? item.id : null)) {
-          if (responses.length >= WEBDAV_MAX_ITEMS) break;
-          appendTree(child, [...segs, child.name], remainingDepth - 1);
-        }
-      }
-    };
-    appendTree(resolved.item, segments, depth);
-    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
-    res.status(207).send(`<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">${responses.join('')}</D:multistatus>`);
-    return;
-  }
-
-  if (method === 'PROPPATCH') {
-    await webdavDrainStream(req);
-    const resolved = webdavResolvePath(user.id, segments);
-    if (!resolved) {
-      res.status(404).send('Not Found');
-      return;
-    }
-    const isCol = resolved.item === null || resolved.item.is_folder === 1;
-    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
-    res.status(207).send(
-      `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response>` +
-      `<D:href>${webdavEscapeXml(webdavEncodeHref(segments, isCol))}</D:href>` +
-      `<D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat>` +
-      `</D:response></D:multistatus>`
-    );
-    return;
-  }
-
-  if (method === 'GET' || method === 'HEAD') {
-    const resolved = webdavResolvePath(user.id, segments);
-    if (!resolved || !resolved.item) {
-      res.status(404).send('Not Found');
-      return;
-    }
-    if (resolved.item.is_folder === 1) {
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.status(200).send('PocketDrive WebDAV collection. Use PROPFIND to list contents.');
-      return;
-    }
-    if (!resolved.item.storage_key) {
-      res.status(404).send('File content missing.');
-      return;
-    }
-    const diskPath = await resolveUserStoragePath(user.id, resolved.item.storage_key);
-    try {
-      await fsp.access(diskPath);
-    } catch {
-      res.status(404).send('File content missing.');
-      return;
-    }
-    if (method === 'HEAD') {
-      const stat = await fsp.stat(diskPath);
-      res.setHeader('ETag', `W/"${resolved.item.id}-v${resolved.item.version}-${stat.size}"`);
-      res.setHeader('Last-Modified', new Date(Number(resolved.item.updated_at || now)).toUTCString());
-      res.setHeader('Content-Type', resolved.item.mime_type || 'application/octet-stream');
-      res.setHeader('Content-Length', String(stat.size));
-      res.setHeader('Accept-Ranges', 'bytes');
-      res.status(200).end();
-      return;
-    }
-    await streamFileWithRange(req, res, diskPath, resolved.item, false);
-    return;
-  }
-
-  if (method === 'MKCOL') {
-    await webdavDrainStream(req);
-    if (segments.length === 0) {
-      res.status(405).send('Root collection already exists.');
-      return;
-    }
-    const parentResolved = webdavResolvePath(user.id, segments.slice(0, -1));
-    if (!parentResolved || (parentResolved.item && parentResolved.item.is_folder !== 1)) {
-      res.status(409).send('Parent collection does not exist.');
-      return;
-    }
-    const folderName = sanitizeFileName(segments[segments.length - 1]);
-    const parentId = parentResolved.item ? parentResolved.item.id : null;
-    if (webdavGetChildByName(user.id, parentId, folderName)) {
-      res.status(405).send('Collection or file already exists.');
-      return;
-    }
-    db.prepare(
-      `INSERT INTO files (id, user_id, parent_id, name, is_folder, mime_type, size_bytes, storage_key, version, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 1, 'inode/directory', 0, NULL, 1, ?, ?)`
-    ).run(crypto.randomUUID(), user.id, parentId, folderName, now, now);
-    invalidateQuotaCache(user.id);
-    res.status(201).end();
-    return;
-  }
-
-  if (method === 'PUT') {
-    if (segments.length === 0) {
-      await webdavDrainStream(req);
-      res.status(405).send('Cannot overwrite root collection.');
-      return;
-    }
-    const parentResolved = webdavResolvePath(user.id, segments.slice(0, -1));
-    if (!parentResolved || (parentResolved.item && parentResolved.item.is_folder !== 1)) {
-      await webdavDrainStream(req);
-      res.status(409).send('Parent collection does not exist.');
-      return;
-    }
-    const parentId = parentResolved.item ? parentResolved.item.id : null;
-    const fileName = sanitizeFileName(segments[segments.length - 1]);
-    const existing = webdavGetChildByName(user.id, parentId, fileName);
-    if (existing && existing.is_folder === 1) {
-      await webdavDrainStream(req);
-      res.status(409).send('Target path is a collection.');
+    if (req.path === GRPC_METHOD_PING) {
+      const outChunks = [];
+      const pingReq = frames[0] ? decodePingRequest(frames[0].payload) : { clientSentMs: Date.now(), clientId: '' };
+      grpcTotalFramesIn += Math.max(1, frames.length);
+      recordGrpcLatency(pingReq.clientSentMs);
+      outChunks.push(encodeGrpcFrame(encodePingResponse({
+        clientSentMs: pingReq.clientSentMs,
+        serverTimeMs: Date.now(),
+        activeStreams: activeGrpcStreams.size,
+        protocol: 'gRPC/HTTP2',
+        latestCursor: grpcLatestCursor
+      })));
+      grpcTotalFramesOut += 1;
+      outChunks.push(encodeGrpcWebTrailersFrame(0));
+      res.status(200).send(Buffer.concat(outChunks));
+      notifyGrpcDashboardListeners();
       return;
     }
 
-    const tempPath = path.join(TEMP_UPLOAD_DIR, `webdav_${crypto.randomUUID()}.part`);
-    let writtenBytes = 0;
-    try {
-      await new Promise((resolve, reject) => {
-        const ws = fs.createWriteStream(tempPath);
-        req.on('data', (chunk) => { writtenBytes += chunk.length; });
-        req.on('error', reject);
-        ws.on('error', reject);
-        ws.on('finish', resolve);
-        req.pipe(ws);
-      });
-    } catch {
-      await fsp.unlink(tempPath).catch(() => {});
-      res.status(500).send('Failed to write uploaded file.');
+    if (req.path === GRPC_METHOD_STATUS) {
+      const st = getGrpcStatusSnapshot();
+      const out = Buffer.concat([
+        encodeGrpcFrame(encodeStatusResponse({
+          state: st.state,
+          activeStreams: st.activeStreams,
+          connectedClients: st.connectedClients,
+          totalFramesIn: st.totalFramesIn,
+          totalFramesOut: st.totalFramesOut,
+          latestCursor: st.latestCursor,
+          lastEventAtMs: st.lastEventAtMs,
+          grpcPort: st.grpcPort,
+          protocol: st.protocol,
+          uptimeSec: st.uptimeSec
+        })),
+        encodeGrpcWebTrailersFrame(0)
+      ]);
+      grpcTotalFramesOut += 1;
+      res.status(200).send(out);
       return;
     }
 
-    const quota = getQuotaForUser(user.id);
-    const prevSize = existing ? Number(existing.size_bytes) || 0 : 0;
-    if (quota.usedBytes - prevSize + writtenBytes > quota.totalBytes) {
-      await fsp.unlink(tempPath).catch(() => {});
-      res.status(507).send('Insufficient storage quota.');
-      return;
-    }
-
-    const mimeType = webdavGuessMime(fileName, req.headers['content-type']);
-    const ext = path.extname(fileName).slice(0, 12).replace(/[^a-zA-Z0-9.]/g, '');
-
-    if (existing) {
-      await snapshotFileVersion(existing);
-      const storageKey = existing.storage_key || `${existing.id}${ext}`;
-      const destPath = await resolveUserStoragePath(user.id, storageKey);
-      await moveFileSafe(tempPath, destPath);
-      db.prepare(
-        `UPDATE files
-         SET storage_key = ?, mime_type = ?, size_bytes = ?, version = version + 1, updated_at = ?
-         WHERE id = ? AND user_id = ?`
-      ).run(storageKey, mimeType, writtenBytes, now, existing.id, user.id);
-      invalidateQuotaCache(user.id);
-      res.setHeader('ETag', `W/"${existing.id}-v${existing.version + 1}-${writtenBytes}"`);
-      res.status(204).end();
-      return;
-    }
-
-    const id = crypto.randomUUID();
-    const storageKey = `${id}${ext}`;
-    const destPath = await resolveUserStoragePath(user.id, storageKey);
-    await moveFileSafe(tempPath, destPath);
-    db.prepare(
-      `INSERT INTO files (id, user_id, parent_id, name, is_folder, mime_type, size_bytes, storage_key, version, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 0, ?, ?, ?, 1, ?, ?)`
-    ).run(id, user.id, parentId, fileName, mimeType, writtenBytes, storageKey, now, now);
-    invalidateQuotaCache(user.id);
-    res.setHeader('ETag', `W/"${id}-v1-${writtenBytes}"`);
-    res.status(201).end();
-    return;
-  }
-
-  if (method === 'DELETE') {
-    await webdavDrainStream(req);
-    if (segments.length === 0) {
-      res.status(403).send('Cannot delete root collection.');
-      return;
-    }
-    const resolved = webdavResolvePath(user.id, segments);
-    if (!resolved || !resolved.item) {
-      res.status(404).send('Not Found');
-      return;
-    }
-    setFolderTreeTrashState(user.id, resolved.item.id, true, now);
-    invalidateQuotaCache(user.id);
-    res.status(204).end();
-    return;
-  }
-
-  if (method === 'MOVE' || method === 'COPY') {
-    await webdavDrainStream(req);
-    if (segments.length === 0) {
-      res.status(403).send('Cannot move or copy root collection.');
-      return;
-    }
-    const srcResolved = webdavResolvePath(user.id, segments);
-    if (!srcResolved || !srcResolved.item) {
-      res.status(404).send('Source not found.');
-      return;
-    }
-    const destSegments = webdavExtractDestPath(req.headers.destination);
-    if (!destSegments || destSegments.length === 0) {
-      res.status(400).send('Invalid Destination header.');
-      return;
-    }
-    const destParentResolved = webdavResolvePath(user.id, destSegments.slice(0, -1));
-    if (!destParentResolved || (destParentResolved.item && destParentResolved.item.is_folder !== 1)) {
-      res.status(409).send('Destination parent collection does not exist.');
-      return;
-    }
-    const destParentId = destParentResolved.item ? destParentResolved.item.id : null;
-    const destName = sanitizeFileName(destSegments[destSegments.length - 1]);
-
-    if (
-      srcResolved.item.is_folder === 1 &&
-      destParentId &&
-      isDescendantFolder(user.id, destParentId, srcResolved.item.id)
-    ) {
-      res.status(403).send('Cannot move or copy a folder into itself.');
-      return;
-    }
-
-    const overwrite = String(req.headers.overwrite || 'T').trim().toUpperCase() !== 'F';
-    const existingDest = webdavGetChildByName(user.id, destParentId, destName);
-    if (existingDest && existingDest.id !== srcResolved.item.id) {
-      if (!overwrite) {
-        res.status(412).send('Destination already exists.');
+    if (req.path === GRPC_METHOD_SYNC_STREAM) {
+      const userId = verifyGrpcBearer(req.headers.authorization);
+      if (!userId) {
+        res.status(200).send(encodeGrpcWebTrailersFrame(16, 'Authentication required'));
         return;
       }
-      setFolderTreeTrashState(user.id, existingDest.id, true, now);
-    }
-
-    if (method === 'MOVE') {
-      db.prepare(
-        `UPDATE files SET parent_id = ?, name = ?, version = version + 1, updated_at = ?
-         WHERE id = ? AND user_id = ?`
-      ).run(destParentId, destName, now, srcResolved.item.id, user.id);
-      invalidateQuotaCache(user.id);
-      res.status(existingDest ? 204 : 201).end();
+      const outChunks = [];
+      const tempStreamId = `bridge-${crypto.randomUUID().slice(0, 8)}`;
+      const send = (payload) => outChunks.push(encodeGrpcFrame(payload));
+      for (const frame of frames) {
+        processGrpcClientFrame(userId, tempStreamId, frame.payload, send);
+      }
+      outChunks.push(encodeGrpcWebTrailersFrame(0));
+      res.status(200).send(Buffer.concat(outChunks));
       return;
     }
 
-    const needed = webdavMeasureTreeBytes(user.id, srcResolved.item);
-    const quota = getQuotaForUser(user.id);
-    if (quota.usedBytes + needed > quota.totalBytes) {
-      res.status(507).send('Insufficient storage quota.');
-      return;
+    res.status(200).send(encodeGrpcWebTrailersFrame(12, 'Method not implemented'));
+  })().catch((err) => {
+    if (!res.headersSent) {
+      res.status(200).send(encodeGrpcWebTrailersFrame(13, err?.message || 'Internal gRPC error'));
     }
-    await webdavCopyTree(user.id, srcResolved.item, destParentId, destName, now);
-    invalidateQuotaCache(user.id);
-    res.status(existingDest ? 204 : 201).end();
-    return;
-  }
-
-  if (method === 'LOCK') {
-    await webdavDrainStream(req);
-    const lockToken = `opaquelocktoken:${crypto.randomUUID()}`;
-    webdavLocks.set(`${user.id}:${req.path}`, { token: lockToken, userId: user.id, path: req.path, expiresAt: now + WEBDAV_LOCK_TTL_MS });
-    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
-    res.setHeader('Lock-Token', `<${lockToken}>`);
-    res.status(200).send(
-      `<?xml version="1.0" encoding="utf-8"?><D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock>` +
-      `<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>0</D:depth>` +
-      `<D:owner><D:href>${webdavEscapeXml(user.username)}</D:href></D:owner>` +
-      `<D:timeout>Second-1800</D:timeout><D:locktoken><D:href>${webdavEscapeXml(lockToken)}</D:href></D:locktoken>` +
-      `</D:activelock></D:lockdiscovery></D:prop>`
-    );
-    return;
-  }
-
-  if (method === 'UNLOCK') {
-    await webdavDrainStream(req);
-    webdavLocks.delete(`${user.id}:${req.path}`);
-    res.status(204).end();
-    return;
-  }
-
-  res.setHeader('Allow', WEBDAV_ALLOW);
-  res.status(405).send('Method Not Allowed');
-}
-
-app.use((req, res, next) => {
-  if (req.path === WEBDAV_PREFIX || req.path.startsWith(`${WEBDAV_PREFIX}/`)) {
-    handleWebDavRequest(req, res).catch((err) => {
-      if (!res.headersSent) res.status(500).send(err?.message || 'WebDAV server error');
-      else res.destroy();
-    });
-    return;
-  }
-  next();
+  });
 });
 
 app.use(express.json({ limit: '10mb' }));
@@ -2890,6 +3214,27 @@ app.get('/', (_req, res) => {
     .fallback-bar-track { height: 8px; border-radius: 999px; background: #e8edf4; overflow: hidden; margin-top: 4px; }
     .fallback-bar-fill { height: 100%; border-radius: 999px; }
     .empty-chart { flex: 1; display: grid; place-items: center; text-align: center; color: var(--muted); font-size: 13px; padding: 24px; }
+    .grpc-badge {
+      display: inline-flex; align-items: center; gap: 8px; padding: 7px 14px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--surface-alt); color: var(--text);
+      font-size: 12px; font-weight: 600; cursor: pointer; transition: all 0.2s ease;
+    }
+    .grpc-badge:hover { transform: translateY(-1px); box-shadow: 0 4px 14px rgba(11,87,208,0.12); }
+    .grpc-badge.live { background: #e6f4ea; border-color: #a8dab5; color: #137333; }
+    .grpc-badge.streaming { background: #e8f0fe; border-color: #aecbfa; color: #0b57d0; }
+    .grpc-badge.connecting { background: #fef7e0; border-color: #fde293; color: #b06000; }
+    .grpc-badge.offline { background: #fce8e6; border-color: #f6aea9; color: #b3261e; }
+    .grpc-dot { width: 9px; height: 9px; border-radius: 999px; background: #5f6368; flex: 0 0 auto; }
+    .grpc-badge.live .grpc-dot { background: #1e8e3e; animation: grpcPulse 2s ease-in-out infinite; }
+    .grpc-badge.streaming .grpc-dot { background: #0b57d0; animation: grpcPulseFast 1s ease-in-out infinite; }
+    .grpc-badge.connecting .grpc-dot { background: #f9ab00; animation: grpcPulseFast 1.2s ease-in-out infinite; }
+    .grpc-badge.offline .grpc-dot { background: #d93025; }
+    @keyframes grpcPulse { 0%,100% { box-shadow: 0 0 0 0 rgba(30,142,62,0.45); } 50% { box-shadow: 0 0 0 6px rgba(30,142,62,0); } }
+    @keyframes grpcPulseFast { 0%,100% { box-shadow: 0 0 0 0 rgba(11,87,208,0.5); transform: scale(1); } 50% { box-shadow: 0 0 0 7px rgba(11,87,208,0); transform: scale(1.12); } }
+    .grpc-meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+    .grpc-stat { background: var(--surface-alt); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; }
+    .grpc-stat-label { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .grpc-stat-val { font-size: 13px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
   </style>
 </head>
 <body>
@@ -2921,6 +3266,10 @@ app.get('/', (_req, res) => {
         </div>
       </div>
       <div class="actions">
+        <button id="grpcHeaderBadge" class="grpc-badge connecting" type="button" title="Click to send live gRPC Ping probe">
+          <span class="grpc-dot"></span>
+          <span id="grpcBadgeText">gRPC H2 &middot; Connecting&hellip;</span>
+        </button>
         <button id="refreshAllBtn" class="secondary">Refresh Stats</button>
         <button id="logoutBtn" class="secondary">Sign Out</button>
       </div>
@@ -2944,10 +3293,22 @@ app.get('/', (_req, res) => {
           <div style="margin-top:14px;"><button id="refreshQrBtn">Refresh QR Code</button></div>
         </div>
         <div style="margin-top:18px;padding-top:16px;border-top:1px solid var(--border);">
-          <h2>Desktop WebDAV Mount</h2>
-          <p class="subtitle">Mount as a network drive in Finder, Windows Explorer, or Linux davfs2 using your PocketDrive username &amp; password.</p>
-          <div id="webdavUrlBox" class="mono" style="margin-top:10px;padding:10px 12px;border-radius:12px;background:var(--surface-alt);border:1px solid var(--border);word-break:break-all;">/webdav</div>
-          <p class="subtitle" style="margin-top:8px;font-size:12px;">PocketDrive Android uses the faster native chunked delta-sync REST API &mdash; not WebDAV.</p>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <h2>gRPC Bidirectional Sync</h2>
+            <span id="grpcCardStatePill" class="pill" style="font-size:11px;">HTTP/2</span>
+          </div>
+          <p class="subtitle">Full-duplex HTTP/2 Protobuf streaming for instant cross-device delta sync.</p>
+          <div id="grpcEndpointBox" class="mono" style="margin-top:10px;padding:10px 12px;border-radius:12px;background:var(--surface-alt);border:1px solid var(--border);word-break:break-all;">grpc://localhost:50051</div>
+          <div class="grpc-meta">
+            <div class="grpc-stat"><div class="grpc-stat-label">Active Streams</div><div id="grpcActiveStreams" class="grpc-stat-val">0</div></div>
+            <div class="grpc-stat"><div class="grpc-stat-label">RTT Latency</div><div id="grpcLatency" class="grpc-stat-val">&mdash;</div></div>
+            <div class="grpc-stat"><div class="grpc-stat-label">Frames In / Out</div><div id="grpcFrames" class="grpc-stat-val">0 / 0</div></div>
+            <div class="grpc-stat"><div class="grpc-stat-label">Sync Cursor</div><div id="grpcCursor" class="grpc-stat-val">0</div></div>
+          </div>
+          <div style="margin-top:10px;display:flex;gap:8px;align-items:center;">
+            <button id="grpcPingBtn" class="secondary" type="button">Test gRPC Ping</button>
+            <span id="grpcPingMsg" class="subtitle" style="margin:0;font-size:12px;"></span>
+          </div>
         </div>
       </div>
     </div>
@@ -2960,12 +3321,96 @@ app.get('/', (_req, res) => {
   <script>
     let sessionToken = null;
     let breakdownRoot = null;
+    let grpcEventSource = null;
+    let grpcPollTimer = null;
     const authSection = document.getElementById('authSection');
     const dashboardSection = document.getElementById('dashboardSection');
     const passcodeWrap = document.getElementById('passcodeWrap');
     const authMsg = document.getElementById('authMsg');
-    const webdavUrlBox = document.getElementById('webdavUrlBox');
-    if (webdavUrlBox) webdavUrlBox.textContent = window.location.origin + '/webdav';
+
+    function updateGrpcUi(st) {
+      const badge = document.getElementById('grpcHeaderBadge');
+      const badgeText = document.getElementById('grpcBadgeText');
+      const endpointBox = document.getElementById('grpcEndpointBox');
+      const cardPill = document.getElementById('grpcCardStatePill');
+      if (!badge || !badgeText || !st) return;
+      const streams = Number(st.activeStreams) || 0;
+      const lat = Number(st.avgLatencyMs) || 0;
+      const isStreaming = st.state === 'streaming' || streams > 0;
+      const isReady = st.enabled && st.state !== 'offline';
+      badge.className = 'grpc-badge ' + (isStreaming ? 'streaming' : isReady ? 'live' : 'offline');
+      badgeText.textContent = isStreaming
+        ? 'gRPC H2 · ' + streams + ' active' + (lat > 0 ? ' · ' + lat + ' ms' : '')
+        : isReady
+          ? 'gRPC H2 · Ready' + (lat > 0 ? ' · ' + lat + ' ms' : '')
+          : 'gRPC · Offline';
+      if (endpointBox) endpointBox.textContent = 'grpc://' + window.location.hostname + ':' + (st.grpcPort || 50051);
+      if (cardPill) cardPill.textContent = (st.transport || 'h2c').toUpperCase();
+      const sEl = document.getElementById('grpcActiveStreams');
+      const lEl = document.getElementById('grpcLatency');
+      const fEl = document.getElementById('grpcFrames');
+      const cEl = document.getElementById('grpcCursor');
+      if (sEl) sEl.textContent = String(streams);
+      if (lEl) lEl.textContent = lat > 0 ? lat + ' ms' : '—';
+      if (fEl) fEl.textContent = (st.totalFramesIn || 0) + ' / ' + (st.totalFramesOut || 0);
+      if (cEl) cEl.textContent = String(st.latestCursor || 0);
+    }
+
+    async function fetchGrpcStatus() {
+      try {
+        const res = await fetch('/api/grpc/status');
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        updateGrpcUi(await res.json());
+      } catch {
+        const badge = document.getElementById('grpcHeaderBadge');
+        const badgeText = document.getElementById('grpcBadgeText');
+        if (badge) badge.className = 'grpc-badge offline';
+        if (badgeText) badgeText.textContent = 'gRPC · Reconnecting…';
+      }
+    }
+
+    function connectGrpcLiveStream() {
+      if (grpcEventSource) { try { grpcEventSource.close(); } catch {} grpcEventSource = null; }
+      if (grpcPollTimer) { clearInterval(grpcPollTimer); grpcPollTimer = null; }
+      fetchGrpcStatus();
+      if (window.EventSource) {
+        grpcEventSource = new EventSource('/api/grpc/stream');
+        grpcEventSource.addEventListener('grpc-status', (ev) => {
+          try { updateGrpcUi(JSON.parse(ev.data)); } catch {}
+        });
+        grpcEventSource.onerror = () => {
+          if (!grpcPollTimer) grpcPollTimer = setInterval(fetchGrpcStatus, 4000);
+        };
+      } else {
+        grpcPollTimer = setInterval(fetchGrpcStatus, 4000);
+      }
+    }
+
+    async function sendGrpcBinaryPing() {
+      const msgEl = document.getElementById('grpcPingMsg');
+      if (msgEl) msgEl.textContent = 'Pinging…';
+      const t0 = performance.now();
+      try {
+        let v = BigInt(Date.now());
+        const payload = [0x08];
+        while (v >= 0x80n) { payload.push(Number((v & 0x7fn) | 0x80n)); v >>= 7n; }
+        payload.push(Number(v));
+        const len = payload.length;
+        const frame = new Uint8Array([0, (len >>> 24) & 255, (len >>> 16) & 255, (len >>> 8) & 255, len & 255, ...payload]);
+        const res = await fetch('/pocketdrive.sync.v1.DriveSyncService/Ping', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/grpc-web+proto' },
+          body: frame
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        await res.arrayBuffer();
+        const rtt = Math.max(0.1, performance.now() - t0).toFixed(1);
+        if (msgEl) msgEl.textContent = 'Pong · ' + rtt + ' ms';
+        await fetchGrpcStatus();
+      } catch {
+        if (msgEl) msgEl.textContent = 'Ping failed';
+      }
+    }
 
     function formatBytes(bytes) {
       const val = Math.max(0, Number(bytes) || 0);
@@ -3132,6 +3577,7 @@ app.get('/', (_req, res) => {
       document.getElementById('welcomeText').textContent = 'Signed in as ' + data.user.username;
       authSection.classList.add('hidden');
       dashboardSection.classList.remove('hidden');
+      connectGrpcLiveStream();
       await Promise.all([loadQr(), loadStorageBreakdown()]);
     }
 
@@ -3149,8 +3595,14 @@ app.get('/', (_req, res) => {
     document.getElementById('loginBtn').onclick = () => authenticate('/api/auth/login');
     document.getElementById('registerBtn').onclick = () => authenticate('/api/auth/register');
     document.getElementById('refreshQrBtn').onclick = loadQr;
-    document.getElementById('refreshAllBtn').onclick = () => Promise.all([loadQr(), loadStorageBreakdown()]);
+    document.getElementById('refreshAllBtn').onclick = () => Promise.all([loadQr(), loadStorageBreakdown(), fetchGrpcStatus()]);
+    const grpcHeaderBadge = document.getElementById('grpcHeaderBadge');
+    if (grpcHeaderBadge) grpcHeaderBadge.onclick = sendGrpcBinaryPing;
+    const grpcPingBtn = document.getElementById('grpcPingBtn');
+    if (grpcPingBtn) grpcPingBtn.onclick = sendGrpcBinaryPing;
     document.getElementById('logoutBtn').onclick = () => {
+      if (grpcEventSource) { try { grpcEventSource.close(); } catch {} grpcEventSource = null; }
+      if (grpcPollTimer) { clearInterval(grpcPollTimer); grpcPollTimer = null; }
       sessionToken = null;
       dashboardSection.classList.add('hidden');
       authSection.classList.remove('hidden');
@@ -3189,7 +3641,18 @@ export {
   purgeExpiredTrashAndSpam,
   invalidateQuotaCache,
   getQuotaForUser,
-  getStorageBreakdownForUser
+  getStorageBreakdownForUser,
+  startGrpcServer,
+  stopGrpcServer,
+  broadcastGrpcDelta,
+  getGrpcStatusSnapshot,
+  encodeSyncClientFrame,
+  decodeSyncClientFrame,
+  encodeSyncServerFrame,
+  decodeSyncServerFrame,
+  encodePingRequest,
+  encodeGrpcFrame,
+  GrpcFrameDecoder
 };
 
 const isMainEntry = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -3210,9 +3673,16 @@ if (isMainEntry) {
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 66_000;
 
+  startGrpcServer(GRPC_PORT).then(() => {
+    console.log(`PocketDrive gRPC Sync (HTTP/2 h2c) listening on grpc://0.0.0.0:${boundGrpcPort}`);
+  }).catch((err) => {
+    console.warn(`PocketDrive gRPC HTTP/2 port unavailable (${err?.message}); falling back to gRPC-Web bridge.`);
+  });
+
   const shutdown = (signal) => {
     console.log(`Received ${signal}, shutting down cleanly...`);
     clearInterval(cleanupTimer);
+    stopGrpcServer().catch(() => {});
     server.close(() => {
       try {
         db.exec('PRAGMA wal_checkpoint(TRUNCATE);');

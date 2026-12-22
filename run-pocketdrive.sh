@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVER_DIR="$SCRIPT_DIR/server"
 
 PORT="${PORT:-8443}"
+GRPC_PORT="${GRPC_PORT:-50051}"
 HOST="${HOST:-0.0.0.0}"
 DATA_DIR="${DATA_DIR:-$SERVER_DIR/data}"
 AUTO_PURGE_DAYS="${AUTO_PURGE_DAYS:-30}"
@@ -21,7 +22,8 @@ Usage:
   ./run-pocketdrive.sh [options]
 
 Options:
-  --port <num>          Server port (default: 8443)
+  --port <num>          HTTP API & Web UI port (default: 8443)
+  --grpc-port <num>     gRPC HTTP/2 sync port (default: 50051)
   --host <addr>         Bind host (default: 0.0.0.0)
   --data-dir <path>     Data directory for SQLite DB & blobs (default: ./server/data)
   --purge-days <num>    Trash/Spam auto-purge retention in days (default: 30)
@@ -43,6 +45,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --port)
       PORT="$2"
+      shift 2
+      ;;
+    --grpc-port)
+      GRPC_PORT="$2"
       shift 2
       ;;
     --host)
@@ -143,9 +149,10 @@ echo "============================================================"
 echo "  PocketDrive Server (Android Backend + Web Drive Frontend)"
 echo "============================================================"
 echo "  Local Web UI:      http://localhost:${PORT}"
-echo "  Android App URL:   http://${LAN_IP}:${PORT} (native REST delta-sync)"
+echo "  Android App URL:   http://${LAN_IP}:${PORT} (gRPC + REST API)"
 echo "  API Base URL:      http://${LAN_IP}:${PORT}/api"
-echo "  WebDAV (Desktop):  http://${LAN_IP}:${PORT}/webdav"
+echo "  gRPC Sync (H2C):   grpc://${LAN_IP}:${GRPC_PORT}"
+echo "  gRPC Live Status:  http://${LAN_IP}:${PORT}/api/grpc/status"
 echo "  Storage Breakdown: http://${LAN_IP}:${PORT}/api/storage/breakdown"
 echo "  Trash Status:      http://${LAN_IP}:${PORT}/api/trash/status"
 echo "  Data Directory:    ${DATA_DIR}"
@@ -155,7 +162,7 @@ echo "  Press Ctrl+C to stop cleanly."
 echo "============================================================"
 echo ""
 
-export PORT HOST DATA_DIR AUTO_PURGE_DAYS
+export PORT GRPC_PORT HOST DATA_DIR AUTO_PURGE_DAYS
 if [[ -n "$PUBLIC_URL" ]]; then
   export PUBLIC_URL
 fi

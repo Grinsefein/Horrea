@@ -19,6 +19,7 @@ import com.lateinlabs.pocketdrive.data.local.StorageMode
 import com.lateinlabs.pocketdrive.data.local.SyncNetworkPolicy
 import com.lateinlabs.pocketdrive.data.local.SyncOpEntity
 import com.lateinlabs.pocketdrive.data.local.ViewLayout
+import com.lateinlabs.pocketdrive.data.grpc.GrpcConnectionStatus
 import com.lateinlabs.pocketdrive.data.network.NetworkStatusSnapshot
 import com.lateinlabs.pocketdrive.data.remote.DriveApiClientFactory
 import com.lateinlabs.pocketdrive.data.remote.PublicShareInfoResponse
@@ -182,7 +183,8 @@ data class DriveUiState(
     val offlineCacheMap: Map<String, CachedFileEntity> = emptyMap(),
     val offlineCacheSummary: OfflineCacheSummary = OfflineCacheSummary(),
     val activeDownloadProgress: BatchTransferProgress? = null,
-    val activeUploadProgress: BatchTransferProgress? = null
+    val activeUploadProgress: BatchTransferProgress? = null,
+    val grpcStatus: GrpcConnectionStatus = GrpcConnectionStatus()
 ) {
     val isSelectionMode: Boolean
         get() = selectedIds.isNotEmpty() || isSelectionModeExplicit
@@ -221,5 +223,6 @@ internal data class TransientStatus(
     val conflictItem: FileItemEntity? = null,
     val evictableCacheBytes: Long = 0L,
     val activeDownloadProgress: BatchTransferProgress? = null,
-    val activeUploadProgress: BatchTransferProgress? = null
+    val activeUploadProgress: BatchTransferProgress? = null,
+    val grpcStatus: GrpcConnectionStatus = GrpcConnectionStatus()
 )

@@ -204,6 +204,43 @@ export function dashboardHtml(): string {
       flex: 1; display: grid; place-items: center; text-align: center;
       color: var(--muted); font-size: 13px; padding: 24px;
     }
+    .grpc-badge {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 7px 14px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--surface-alt);
+      color: var(--text); font-size: 12px; font-weight: 600;
+      cursor: pointer; transition: all 0.2s ease;
+    }
+    .grpc-badge:hover { transform: translateY(-1px); box-shadow: 0 4px 14px rgba(11, 87, 208, 0.12); }
+    .grpc-badge.live { background: #e6f4ea; border-color: #a8dab5; color: #137333; }
+    .grpc-badge.streaming { background: #e8f0fe; border-color: #aecbfa; color: #0b57d0; }
+    .grpc-badge.connecting { background: #fef7e0; border-color: #fde293; color: #b06000; }
+    .grpc-badge.offline { background: #fce8e6; border-color: #f6aea9; color: #b3261e; }
+    .grpc-dot {
+      width: 9px; height: 9px; border-radius: 999px; background: #5f6368;
+      position: relative; flex: 0 0 auto;
+    }
+    .grpc-badge.live .grpc-dot { background: #1e8e3e; animation: grpcPulse 2s ease-in-out infinite; }
+    .grpc-badge.streaming .grpc-dot { background: #0b57d0; animation: grpcPulseFast 1s ease-in-out infinite; }
+    .grpc-badge.connecting .grpc-dot { background: #f9ab00; animation: grpcPulseFast 1.2s ease-in-out infinite; }
+    .grpc-badge.offline .grpc-dot { background: #d93025; }
+    @keyframes grpcPulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(30, 142, 62, 0.45); }
+      50% { box-shadow: 0 0 0 6px rgba(30, 142, 62, 0); }
+    }
+    @keyframes grpcPulseFast {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(11, 87, 208, 0.5); transform: scale(1); }
+      50% { box-shadow: 0 0 0 7px rgba(11, 87, 208, 0); transform: scale(1.12); }
+    }
+    .grpc-meta {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 10px;
+    }
+    .grpc-stat {
+      background: var(--surface-alt); border: 1px solid var(--border);
+      border-radius: 10px; padding: 8px 10px;
+    }
+    .grpc-stat-label { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .grpc-stat-val { font-size: 13px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
   </style>
 </head>
 <body>
@@ -235,6 +272,10 @@ export function dashboardHtml(): string {
         </div>
       </div>
       <div class="actions">
+        <button id="grpcHeaderBadge" class="grpc-badge connecting" type="button" title="Click to send live gRPC Ping probe">
+          <span class="grpc-dot"></span>
+          <span id="grpcBadgeText">gRPC H2 &middot; Connecting&hellip;</span>
+        </button>
         <button id="refreshAllBtn" class="secondary">Refresh Stats</button>
         <button id="logoutBtn" class="secondary">Sign Out</button>
       </div>
@@ -264,10 +305,22 @@ export function dashboardHtml(): string {
           </div>
         </div>
         <div style="margin-top:18px;padding-top:16px;border-top:1px solid var(--border);">
-          <h2>Desktop WebDAV Mount</h2>
-          <p class="subtitle">Mount as a network drive in Finder, Windows Explorer, or Linux davfs2 using your PocketDrive username &amp; password.</p>
-          <div id="webdavUrlBox" class="mono" style="margin-top:10px;padding:10px 12px;border-radius:12px;background:var(--surface-alt);border:1px solid var(--border);word-break:break-all;">/webdav</div>
-          <p class="subtitle" style="margin-top:8px;font-size:12px;">PocketDrive Android uses the faster native chunked delta-sync REST API &mdash; not WebDAV.</p>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <h2>gRPC Bidirectional Sync</h2>
+            <span id="grpcCardStatePill" class="pill" style="font-size:11px;">HTTP/2</span>
+          </div>
+          <p class="subtitle">Full-duplex HTTP/2 Protobuf streaming for instant cross-device delta sync.</p>
+          <div id="grpcEndpointBox" class="mono" style="margin-top:10px;padding:10px 12px;border-radius:12px;background:var(--surface-alt);border:1px solid var(--border);word-break:break-all;">grpc://localhost:50051</div>
+          <div class="grpc-meta">
+            <div class="grpc-stat"><div class="grpc-stat-label">Active Streams</div><div id="grpcActiveStreams" class="grpc-stat-val">0</div></div>
+            <div class="grpc-stat"><div class="grpc-stat-label">RTT Latency</div><div id="grpcLatency" class="grpc-stat-val">&mdash;</div></div>
+            <div class="grpc-stat"><div class="grpc-stat-label">Frames In / Out</div><div id="grpcFrames" class="grpc-stat-val">0 / 0</div></div>
+            <div class="grpc-stat"><div class="grpc-stat-label">Sync Cursor</div><div id="grpcCursor" class="grpc-stat-val">0</div></div>
+          </div>
+          <div style="margin-top:10px;display:flex;gap:8px;align-items:center;">
+            <button id="grpcPingBtn" class="secondary" type="button">Test gRPC Ping</button>
+            <span id="grpcPingMsg" class="subtitle" style="margin:0;font-size:12px;"></span>
+          </div>
         </div>
       </div>
     </div>
@@ -286,8 +339,101 @@ export function dashboardHtml(): string {
     const dashboardSection = document.getElementById('dashboardSection');
     const passcodeWrap = document.getElementById('passcodeWrap');
     const authMsg = document.getElementById('authMsg');
-    const webdavUrlBox = document.getElementById('webdavUrlBox');
-    if (webdavUrlBox) webdavUrlBox.textContent = window.location.origin + '/webdav';
+    let grpcEventSource = null;
+    let grpcPollTimer = null;
+
+    function updateGrpcUi(st) {
+      const badge = document.getElementById('grpcHeaderBadge');
+      const badgeText = document.getElementById('grpcBadgeText');
+      const endpointBox = document.getElementById('grpcEndpointBox');
+      const cardPill = document.getElementById('grpcCardStatePill');
+      if (!badge || !badgeText || !st) return;
+
+      const streams = Number(st.activeStreams) || 0;
+      const lat = Number(st.avgLatencyMs) || 0;
+      const isStreaming = st.state === 'streaming' || streams > 0;
+      const isReady = st.enabled && st.state !== 'offline';
+
+      badge.className = 'grpc-badge ' + (isStreaming ? 'streaming' : isReady ? 'live' : 'offline');
+      if (isStreaming) {
+        badgeText.textContent = 'gRPC H2 · ' + streams + ' active' + (lat > 0 ? ' · ' + lat + ' ms' : '');
+      } else if (isReady) {
+        badgeText.textContent = 'gRPC H2 · Ready' + (lat > 0 ? ' · ' + lat + ' ms' : '');
+      } else {
+        badgeText.textContent = 'gRPC · Offline';
+      }
+
+      if (endpointBox) {
+        const port = st.grpcPort || 50051;
+        endpointBox.textContent = 'grpc://' + window.location.hostname + ':' + port;
+      }
+      if (cardPill) cardPill.textContent = (st.transport || 'h2c').toUpperCase();
+      const sEl = document.getElementById('grpcActiveStreams');
+      const lEl = document.getElementById('grpcLatency');
+      const fEl = document.getElementById('grpcFrames');
+      const cEl = document.getElementById('grpcCursor');
+      if (sEl) sEl.textContent = String(streams);
+      if (lEl) lEl.textContent = lat > 0 ? lat + ' ms' : '—';
+      if (fEl) fEl.textContent = (st.totalFramesIn || 0) + ' / ' + (st.totalFramesOut || 0);
+      if (cEl) cEl.textContent = String(st.latestCursor || 0);
+    }
+
+    async function fetchGrpcStatus() {
+      try {
+        const res = await fetch('/api/grpc/status');
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        updateGrpcUi(await res.json());
+      } catch {
+        const badge = document.getElementById('grpcHeaderBadge');
+        const badgeText = document.getElementById('grpcBadgeText');
+        if (badge) badge.className = 'grpc-badge offline';
+        if (badgeText) badgeText.textContent = 'gRPC · Reconnecting…';
+      }
+    }
+
+    function connectGrpcLiveStream() {
+      if (grpcEventSource) { try { grpcEventSource.close(); } catch {} grpcEventSource = null; }
+      if (grpcPollTimer) { clearInterval(grpcPollTimer); grpcPollTimer = null; }
+      fetchGrpcStatus();
+      if (window.EventSource) {
+        grpcEventSource = new EventSource('/api/grpc/stream');
+        grpcEventSource.addEventListener('grpc-status', (ev) => {
+          try { updateGrpcUi(JSON.parse(ev.data)); } catch {}
+        });
+        grpcEventSource.onerror = () => {
+          if (!grpcPollTimer) grpcPollTimer = setInterval(fetchGrpcStatus, 4000);
+        };
+      } else {
+        grpcPollTimer = setInterval(fetchGrpcStatus, 4000);
+      }
+    }
+
+    async function sendGrpcBinaryPing() {
+      const msgEl = document.getElementById('grpcPingMsg');
+      if (msgEl) msgEl.textContent = 'Pinging…';
+      const t0 = performance.now();
+      try {
+        // 5-byte gRPC frame carrying PingRequest(client_sent_ms=Date.now())
+        let v = BigInt(Date.now());
+        const payload = [0x08];
+        while (v >= 0x80n) { payload.push(Number((v & 0x7fn) | 0x80n)); v >>= 7n; }
+        payload.push(Number(v));
+        const len = payload.length;
+        const frame = new Uint8Array([0, (len >>> 24) & 255, (len >>> 16) & 255, (len >>> 8) & 255, len & 255, ...payload]);
+        const res = await fetch('/pocketdrive.sync.v1.DriveSyncService/Ping', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/grpc-web+proto' },
+          body: frame
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        await res.arrayBuffer();
+        const rtt = Math.max(0.1, performance.now() - t0).toFixed(1);
+        if (msgEl) msgEl.textContent = 'Pong · ' + rtt + ' ms';
+        await fetchGrpcStatus();
+      } catch (err) {
+        if (msgEl) msgEl.textContent = 'Ping failed';
+      }
+    }
 
     function formatBytes(bytes) {
       const val = Math.max(0, Number(bytes) || 0);
@@ -554,6 +700,7 @@ export function dashboardHtml(): string {
       document.getElementById('welcomeText').textContent = 'Signed in as ' + (data.user.username || data.user.email || data.user.name);
       authSection.classList.add('hidden');
       dashboardSection.classList.remove('hidden');
+      connectGrpcLiveStream();
       await Promise.all([loadQr(), loadStorageBreakdown()]);
     }
 
@@ -571,8 +718,14 @@ export function dashboardHtml(): string {
     document.getElementById('loginBtn').onclick = () => authenticate('/api/auth/login');
     document.getElementById('registerBtn').onclick = () => authenticate('/api/auth/register');
     document.getElementById('refreshQrBtn').onclick = loadQr;
-    document.getElementById('refreshAllBtn').onclick = () => Promise.all([loadQr(), loadStorageBreakdown()]);
+    document.getElementById('refreshAllBtn').onclick = () => Promise.all([loadQr(), loadStorageBreakdown(), fetchGrpcStatus()]);
+    const grpcHeaderBadge = document.getElementById('grpcHeaderBadge');
+    if (grpcHeaderBadge) grpcHeaderBadge.onclick = sendGrpcBinaryPing;
+    const grpcPingBtn = document.getElementById('grpcPingBtn');
+    if (grpcPingBtn) grpcPingBtn.onclick = sendGrpcBinaryPing;
     document.getElementById('logoutBtn').onclick = () => {
+      if (grpcEventSource) { try { grpcEventSource.close(); } catch {} grpcEventSource = null; }
+      if (grpcPollTimer) { clearInterval(grpcPollTimer); grpcPollTimer = null; }
       sessionToken = null;
       latestBreakdown = null;
       dashboardSection.classList.add('hidden');

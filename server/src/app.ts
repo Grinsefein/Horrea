@@ -12,14 +12,14 @@ import { registerLegacyAuthRoutes } from './controllers/auth.controller.ts';
 import { registerFilesRoutes } from './controllers/files.controller.ts';
 import { registerSharesRoutes } from './controllers/shares.controller.ts';
 import { registerPagesRoutes } from './controllers/pages.controller.ts';
-import { registerWebDavRoutes } from './controllers/webdav.controller.ts';
+import { registerGrpcRoutes } from './controllers/grpc.controller.ts';
 
 export const app = express();
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
 
-// Built-in WebDAV endpoint for desktop OS network mounting (Android uses native REST delta sync)
-registerWebDavRoutes(app);
+// High-performance gRPC bidirectional streaming sync & real-time telemetry (replaces WebDAV)
+registerGrpcRoutes(app);
 
 app.use(express.json({ limit: '10mb' }));
 app.use(express.text({ type: ['text/*', 'application/json', 'application/javascript'], limit: '10mb' }));

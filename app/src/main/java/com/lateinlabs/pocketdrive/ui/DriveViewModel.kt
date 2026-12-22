@@ -20,6 +20,8 @@ import com.lateinlabs.pocketdrive.data.local.StorageMode
 import com.lateinlabs.pocketdrive.data.local.SyncNetworkPolicy
 import com.lateinlabs.pocketdrive.data.local.SyncOpEntity
 import com.lateinlabs.pocketdrive.data.local.ViewLayout
+import com.lateinlabs.pocketdrive.data.grpc.GrpcConnectionStatus
+import com.lateinlabs.pocketdrive.data.grpc.GrpcSyncClient
 import com.lateinlabs.pocketdrive.data.network.NetworkStatusSnapshot
 import com.lateinlabs.pocketdrive.data.remote.DriveApiClientFactory
 import com.lateinlabs.pocketdrive.data.remote.PublicShareInfoResponse
@@ -37,6 +39,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -57,10 +61,42 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
     private val isSearchActiveFlow = MutableStateFlow(false)
     private val mimeFilterFlow = MutableStateFlow(MimeFilter.ALL)
     private val transientFlow = MutableStateFlow(TransientStatus())
+    private val grpcClient = GrpcSyncClient()
     private var previewJob: Job? = null
     private var activePreviewId: String? = null
 
     init {
+        viewModelScope.launch {
+            grpcClient.statusFlow.collect { status ->
+                transientFlow.update { it.copy(grpcStatus = status) }
+            }
+        }
+        viewModelScope.launch {
+            repository.configFlow
+                .map { Triple(it.activeMode, it.serverUrl to it.authToken, it.grpcSyncEnabled to it.grpcPort) }
+                .distinctUntilChanged()
+                .collect { (mode, endpointAuth, grpcCfg) ->
+                    val (url, token) = endpointAuth
+                    val (enabled, port) = grpcCfg
+                    if (mode == StorageMode.SELF_HOSTED && enabled && url.isNotBlank() && token.isNotBlank()) {
+                        grpcClient.startBidirectionalStream(
+                            serverUrl = url,
+                            authToken = token,
+                            grpcPort = port,
+                            onRemoteDelta = { frame ->
+                                if (frame.serverCursor > 0L) {
+                                    viewModelScope.launch {
+                                        runCatching { repository.prefs.setChangeFeedCursor(frame.serverCursor) }
+                                    }
+                                }
+                                repository.triggerSyncNow()
+                            }
+                        )
+                    } else {
+                        grpcClient.stop()
+                    }
+                }
+        }
         viewModelScope.launch {
             runCatching {
                 DriveSyncScheduler.schedulePeriodicTrashPurge(
@@ -252,7 +288,8 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
             offlineCacheMap = lists.offlineCacheEntries.associateBy { it.fileId },
             offlineCacheSummary = OfflineCacheSummary.fromEntries(lists.offlineCacheEntries),
             activeDownloadProgress = transient.activeDownloadProgress,
-            activeUploadProgress = transient.activeUploadProgress
+            activeUploadProgress = transient.activeUploadProgress,
+            grpcStatus = transient.grpcStatus
         )
     }.stateIn(
         scope = viewModelScope,
@@ -1459,7 +1496,59 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
 
     fun triggerSyncNow() {
         repository.triggerSyncNow()
+        val cfg = uiState.value.config
+        if (cfg.activeMode == StorageMode.SELF_HOSTED && cfg.grpcSyncEnabled && cfg.serverUrl.isNotBlank()) {
+            viewModelScope.launch {
+                grpcClient.syncBatchViaBridge(
+                    serverUrl = cfg.serverUrl,
+                    authToken = cfg.authToken,
+                    sinceCursor = cfg.changeFeedCursor,
+                    grpcPort = cfg.grpcPort
+                )
+            }
+        }
         postMessage("Syncing with server...")
+    }
+
+    fun pingGrpcNow() {
+        val cfg = uiState.value.config
+        val targetUrl = cfg.serverUrl.ifBlank { "http://127.0.0.1:8443" }
+        viewModelScope.launch {
+            grpcClient.ping(targetUrl, cfg.grpcPort)
+                .onSuccess { resp ->
+                    val lat = uiState.value.grpcStatus.latencyMs
+                    postMessage("gRPC Pong · ${lat} ms (${resp.activeStreams} active streams)")
+                }
+                .onFailure { err ->
+                    setErrorBanner("gRPC ping failed · ${err.message ?: "Server unreachable"}")
+                }
+        }
+    }
+
+    fun syncViaGrpcNow() {
+        val cfg = uiState.value.config
+        if (cfg.activeMode != StorageMode.SELF_HOSTED || cfg.serverUrl.isBlank()) {
+            postMessage("Connect to a self-hosted server to start gRPC sync")
+            return
+        }
+        viewModelScope.launch {
+            grpcClient.syncBatchViaBridge(
+                serverUrl = cfg.serverUrl,
+                authToken = cfg.authToken,
+                sinceCursor = cfg.changeFeedCursor,
+                grpcPort = cfg.grpcPort
+            ).onSuccess { frames ->
+                postMessage("gRPC stream synced · ${frames.size} frame(s)")
+                repository.triggerSyncNow()
+            }.onFailure { err ->
+                setErrorBanner("gRPC sync failed · ${err.message ?: "Try again"}")
+            }
+        }
+    }
+
+    override fun onCleared() {
+        grpcClient.stop()
+        super.onCleared()
     }
 
     fun retryFailedSyncOps() {

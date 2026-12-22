@@ -115,7 +115,9 @@ data class ServerConfig(
     val filesOriginUrl: String = "",
     val changeFeedCursor: Long = 0L,
     val signedUrlsEnabled: Boolean = true,
-    val mimeSniffingStrict: Boolean = true
+    val mimeSniffingStrict: Boolean = true,
+    val grpcPort: Int = 50051,
+    val grpcSyncEnabled: Boolean = true
 )
 
 class ServerPreferences(private val context: Context) {
@@ -157,6 +159,8 @@ class ServerPreferences(private val context: Context) {
         val CHANGE_FEED_CURSOR = longPreferencesKey("change_feed_cursor")
         val SIGNED_URLS_ENABLED = booleanPreferencesKey("signed_urls_enabled")
         val MIME_SNIFFING_STRICT = booleanPreferencesKey("mime_sniffing_strict")
+        val GRPC_PORT = intPreferencesKey("grpc_port")
+        val GRPC_SYNC_ENABLED = booleanPreferencesKey("grpc_sync_enabled")
     }
 
     val configFlow: Flow<ServerConfig> = context.dataStore.data.map { prefs ->
@@ -397,6 +401,14 @@ class ServerPreferences(private val context: Context) {
         context.dataStore.edit { it[Keys.MIME_SNIFFING_STRICT] = enabled }
     }
 
+    suspend fun setGrpcPort(port: Int) {
+        context.dataStore.edit { it[Keys.GRPC_PORT] = port.coerceIn(1, 65535) }
+    }
+
+    suspend fun setGrpcSyncEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.GRPC_SYNC_ENABLED] = enabled }
+    }
+
     private fun parseSavedAccounts(raw: String?): List<SavedAccount> {
         if (raw.isNullOrBlank()) return emptyList()
         return runCatching {
@@ -505,7 +517,9 @@ class ServerPreferences(private val context: Context) {
             filesOriginUrl = this[Keys.FILES_ORIGIN_URL] ?: "",
             changeFeedCursor = this[Keys.CHANGE_FEED_CURSOR] ?: 0L,
             signedUrlsEnabled = this[Keys.SIGNED_URLS_ENABLED] ?: true,
-            mimeSniffingStrict = this[Keys.MIME_SNIFFING_STRICT] ?: true
+            mimeSniffingStrict = this[Keys.MIME_SNIFFING_STRICT] ?: true,
+            grpcPort = (this[Keys.GRPC_PORT] ?: 50051).coerceIn(1, 65535),
+            grpcSyncEnabled = this[Keys.GRPC_SYNC_ENABLED] ?: true
         )
     }
 }

@@ -1,0 +1,78 @@
+syntax = "proto3";
+
+package pocketdrive.sync.v1;
+
+option java_package = "com.lateinlabs.pocketdrive.data.grpc.proto";
+option java_multiple_files = true;
+
+// High-performance bidirectional streaming synchronization service replacing WebDAV.
+service DriveSyncService {
+  // Full-duplex bidirectional sync stream over HTTP/2.
+  rpc SyncStream(stream SyncClientFrame) returns (stream SyncServerFrame);
+
+  // Low-latency unary ping probe for connection health and RTT measurement.
+  rpc Ping(PingRequest) returns (PingResponse);
+
+  // Live telemetry snapshot for server dashboard status indicators.
+  rpc GetSyncStatus(StatusRequest) returns (StatusResponse);
+}
+
+message FileDelta {
+  string id = 1;
+  string parent_id = 2;
+  string name = 3;
+  bool is_folder = 4;
+  string mime_type = 5;
+  int64 size_bytes = 6;
+  int32 version = 7;
+  bool is_trashed = 8;
+  bool is_starred = 9;
+  int64 updated_at_ms = 10;
+}
+
+message SyncClientFrame {
+  string client_id = 1;
+  int64 since_cursor = 2;
+  int64 sent_at_ms = 3;
+  string event_type = 4; // HELLO | HEARTBEAT | UPSERT | DELETE | ACK | PING
+  FileDelta delta = 5;
+}
+
+message SyncServerFrame {
+  int64 server_cursor = 1;
+  int64 sent_at_ms = 2;
+  string event_type = 3; // WELCOME | HEARTBEAT | DELTA | ACK | ERROR | PONG
+  int32 active_streams = 4;
+  FileDelta delta = 5;
+  string message = 6;
+}
+
+message PingRequest {
+  int64 client_sent_ms = 1;
+  string client_id = 2;
+}
+
+message PingResponse {
+  int64 client_sent_ms = 1;
+  int64 server_time_ms = 2;
+  int32 active_streams = 3;
+  string protocol = 4;
+  int64 latest_cursor = 5;
+}
+
+message StatusRequest {
+  string client_id = 1;
+}
+
+message StatusResponse {
+  string state = 1;
+  int32 active_streams = 2;
+  int32 connected_clients = 3;
+  int64 total_frames_in = 4;
+  int64 total_frames_out = 5;
+  int64 latest_cursor = 6;
+  int64 last_event_at_ms = 7;
+  int32 grpc_port = 8;
+  string protocol = 9;
+  int64 uptime_sec = 10;
+}
