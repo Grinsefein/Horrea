@@ -846,7 +846,7 @@ internal fun SuggestedCarouselSection(
                         ) {
                             if (cachedImg != null) {
                                 AsyncImage(
-                                    model = cachedImg,
+                                    model = rememberThumbnailRequest(cachedImg, sizePx = 1024),
                                     contentDescription = item.name,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()

@@ -101,6 +101,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -108,6 +109,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.lateinlabs.pocketdrive.R
 import com.lateinlabs.pocketdrive.data.local.CachedFileEntity
 import com.lateinlabs.pocketdrive.data.local.FileItemEntity
@@ -124,6 +126,22 @@ import com.lateinlabs.pocketdrive.ui.HomeSubTab
 import com.lateinlabs.pocketdrive.ui.theme.DriveMotion
 import com.lateinlabs.pocketdrive.ui.theme.LocalDriveColors
 import java.io.File
+
+/**
+ * Bounded-size Coil request for list/grid thumbnails. Without an explicit [sizePx],
+ * Coil decodes the full-resolution cached image for every row.
+ */
+@Composable
+internal fun rememberThumbnailRequest(model: Any?, sizePx: Int): ImageRequest {
+    val context = LocalContext.current
+    return remember(model, sizePx) {
+        ImageRequest.Builder(context)
+            .data(model)
+            .size(sizePx)
+            .crossfade(true)
+            .build()
+    }
+}
 
 @Composable
 internal fun FilePreviewPlaceholderGraphic(item: FileItemEntity) {
@@ -242,7 +260,7 @@ internal fun DriveActivityFeedCard(
 
             if (cachedImg != null) {
                 AsyncImage(
-                    model = cachedImg,
+                    model = rememberThumbnailRequest(cachedImg, sizePx = 1024),
                     contentDescription = item.name,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
@@ -413,7 +431,7 @@ internal fun DriveListItemRow(
                     }
                 } else if (cachedImg != null) {
                     AsyncImage(
-                        model = cachedImg,
+                        model = rememberThumbnailRequest(cachedImg, sizePx = 256),
                         contentDescription = item.name,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -756,7 +774,7 @@ internal fun DriveGridCard(
             ) {
                 if (cachedImg != null) {
                     AsyncImage(
-                        model = cachedImg,
+                        model = rememberThumbnailRequest(cachedImg, sizePx = 512),
                         contentDescription = item.name,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()

@@ -80,6 +80,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.lateinlabs.pocketdrive.data.local.FileItemEntity
 import com.lateinlabs.pocketdrive.ui.components.DriveFileTypeBadge
 import com.lateinlabs.pocketdrive.ui.components.ExpressiveOrbitLoadingState
@@ -357,6 +358,17 @@ fun FilePreviewScreen(
 
 @Composable
 private fun ZoomableImagePreview(file: File, contentDescription: String) {
+    val context = LocalContext.current
+    // Cap decode size: the preview is zoomable, but a full-resolution 12 MP+ decode
+    // is still the main OOM risk on this screen.
+    val previewRequest =
+        remember(file) {
+            ImageRequest.Builder(context)
+                .data(file)
+                .size(2048)
+                .crossfade(true)
+                .build()
+        }
     var scale by remember { mutableFloatStateOf(1f) }
     var offsetX by remember { mutableFloatStateOf(0f) }
     var offsetY by remember { mutableFloatStateOf(0f) }
@@ -380,7 +392,7 @@ private fun ZoomableImagePreview(file: File, contentDescription: String) {
         contentAlignment = Alignment.Center
     ) {
         AsyncImage(
-            model = file,
+            model = previewRequest,
             contentDescription = contentDescription,
             contentScale = ContentScale.Fit,
             modifier = Modifier
