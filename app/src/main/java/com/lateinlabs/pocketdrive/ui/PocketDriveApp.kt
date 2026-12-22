@@ -2,14 +2,18 @@ package com.lateinlabs.pocketdrive.ui
 
 import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -102,18 +106,41 @@ import com.lateinlabs.pocketdrive.ui.screens.SettingsScreen
 import com.lateinlabs.pocketdrive.ui.screens.SharedDrivesScreen
 import com.lateinlabs.pocketdrive.ui.screens.StorageQuotaScreen
 import com.lateinlabs.pocketdrive.ui.screens.SyncQueueScreen
+import com.lateinlabs.pocketdrive.ui.theme.DriveMotion
 import com.lateinlabs.pocketdrive.ui.theme.LocalAppStrings
 import com.lateinlabs.pocketdrive.ui.theme.PocketDriveTheme
 import com.lateinlabs.pocketdrive.ui.theme.rememberDriveHapticFeedback
 import kotlinx.coroutines.launch
 import java.io.File
 
+private enum class AppOverlayMode {
+    DRIVE,
+    DOCUMENT_SCANNER,
+    QR_SCANNER,
+    FILE_PREVIEW
+}
+
+private fun DrawerDestination?.isSubScreenDestination(): Boolean = when (this) {
+    DrawerDestination.SERVER_HUB,
+    DrawerDestination.SYNC_QUEUE,
+    DrawerDestination.STORAGE,
+    DrawerDestination.SHARED_DRIVES,
+    DrawerDestination.SETTINGS,
+    DrawerDestination.GUEST_SHARE -> true
+    else -> false
+}
+
+private fun DrawerDestination?.routeBucket(): Any =
+    if (this.isSubScreenDestination()) this!! else "drive_browser"
+
 @Composable
 fun PocketDriveApp(
     viewModel: DriveViewModel = viewModel(),
     initialShortcutAction: String? = null,
     incomingShare: IncomingSharePayload? = null,
-    onConsumeIncomingShare: () -> Unit = {}
+    onConsumeIncomingShare: () -> Unit = {},
+    authCallbackUri: Uri? = null,
+    onConsumeAuthCallback: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val allActive by viewModel.repository.allActiveFlow.collectAsStateWithLifecycle(initialValue = emptyList())
@@ -131,7 +158,6 @@ fun PocketDriveApp(
     var showQrScanner by remember { mutableStateOf(false) }
     var showDocumentScanner by remember { mutableStateOf(false) }
     var showCreateSharedDrive by remember { mutableStateOf(false) }
-    var showRustSpecDialog by remember { mutableStateOf(false) }
     var showBatchMoveDialog by remember { mutableStateOf(false) }
     var showBatchDeleteForeverConfirm by remember { mutableStateOf(false) }
     var showEmptyTrashConfirm by remember { mutableStateOf(false) }
@@ -171,11 +197,22 @@ fun PocketDriveApp(
         hasNotificationPermission = granted
     }
 
-    val composeYamlPreview = remember {
-        viewModel.repository.readBundledServerFile("docker-compose.yml")
+    LaunchedEffect(authCallbackUri) {
+        if (authCallbackUri != null) {
+            viewModel.handleAuthDeepLink(authCallbackUri)
+            onConsumeAuthCallback()
+        }
     }
-    val rustSpecPreview = remember {
-        viewModel.repository.readBundledServerFile("RUST_BLUEPRINT_SPEC.md")
+
+    fun openExternalUrl(url: String) {
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            viewModel.setErrorBanner("No browser available to open PocketDrive Web")
+        }
     }
 
     val mediaPickerLauncher = rememberLauncherForActivityResult(
@@ -216,13 +253,6 @@ fun PocketDriveApp(
         }
     }
 
-    val exportServerZipLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/zip")
-    ) { destUri ->
-        if (destUri != null) {
-            viewModel.exportServerBundle(destUri)
-        }
-    }
 
     val backupFolderLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -353,32 +383,6 @@ fun PocketDriveApp(
         }
     }
 
-    fun shareServerZipBundle() {
-        scope.launch {
-            viewModel.repository.createShareableServerZipFile()
-                .onSuccess { zipFile ->
-                    val uri = FileProvider.getUriForFile(
-                        context,
-                        "${BuildConfig.APPLICATION_ID}.fileprovider",
-                        zipFile
-                    )
-                    val intent = Intent(Intent.ACTION_SEND).apply {
-                        type = "application/zip"
-                        putExtra(Intent.EXTRA_STREAM, uri)
-                        putExtra(Intent.EXTRA_SUBJECT, "PocketDrive Self-Hosted Server")
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    runCatching {
-                        context.startActivity(Intent.createChooser(intent, "Send pocketdrive-server.zip"))
-                    }.onFailure {
-                        viewModel.setErrorBanner("No app available to send ZIP file")
-                    }
-                }
-                .onFailure {
-                    viewModel.setErrorBanner(it.message ?: "Unable to package server bundle")
-                }
-        }
-    }
 
     PocketDriveTheme(
         themeMode = uiState.config.themeMode,
@@ -389,77 +393,114 @@ fun PocketDriveApp(
         val strings = LocalAppStrings.current
         val performHaptic = rememberDriveHapticFeedback()
 
-        when {
-            showDocumentScanner -> {
-                DocumentScannerScreen(
-                    folders = uiState.allFolders,
-                    initialParentId = if (uiState.selectedTab == DriveTab.FILES) {
-                        uiState.folderStack.lastOrNull()?.id
-                    } else null,
-                    onClose = { showDocumentScanner = false },
-                    onSavePdf = { pdfFile, suggestedName, targetParentId ->
-                        showDocumentScanner = false
-                        viewModel.importScannedPdf(
-                            pdfFile = pdfFile,
-                            suggestedName = suggestedName,
-                            targetParentId = targetParentId,
-                            useExplicitParent = true
+        // Retain last preview snapshot so exit animation renders smoothly without flashing blank.
+        var lastPreviewFile by remember { mutableStateOf(uiState.previewFile) }
+        var lastPreviewLocalFile by remember { mutableStateOf(uiState.previewLocalFile) }
+        var lastPreviewStreamInfo by remember { mutableStateOf(uiState.previewStreamInfo) }
+        var lastIsGuestPreview by remember { mutableStateOf(uiState.isGuestPreview) }
+        if (uiState.previewFile != null) {
+            lastPreviewFile = uiState.previewFile
+            lastPreviewLocalFile = uiState.previewLocalFile
+            lastPreviewStreamInfo = uiState.previewStreamInfo
+            lastIsGuestPreview = uiState.isGuestPreview
+        }
+
+        val overlayMode = when {
+            showDocumentScanner -> AppOverlayMode.DOCUMENT_SCANNER
+            showQrScanner -> AppOverlayMode.QR_SCANNER
+            uiState.previewFile != null -> AppOverlayMode.FILE_PREVIEW
+            else -> AppOverlayMode.DRIVE
+        }
+
+        AnimatedContent(
+            targetState = overlayMode,
+            transitionSpec = {
+                when {
+                    targetState != AppOverlayMode.DRIVE && initialState == AppOverlayMode.DRIVE ->
+                        DriveMotion.containerReveal()
+                    targetState == AppOverlayMode.DRIVE && initialState != AppOverlayMode.DRIVE ->
+                        DriveMotion.containerDismiss()
+                    else -> DriveMotion.fadeThrough()
+                }
+            },
+            label = "app_overlay_mode_transition"
+        ) { mode ->
+            when (mode) {
+                AppOverlayMode.DOCUMENT_SCANNER -> {
+                    DocumentScannerScreen(
+                        folders = uiState.allFolders,
+                        initialParentId = if (uiState.selectedTab == DriveTab.FILES) {
+                            uiState.folderStack.lastOrNull()?.id
+                        } else null,
+                        onClose = { showDocumentScanner = false },
+                        onSavePdf = { pdfFile, suggestedName, targetParentId ->
+                            showDocumentScanner = false
+                            viewModel.importScannedPdf(
+                                pdfFile = pdfFile,
+                                suggestedName = suggestedName,
+                                targetParentId = targetParentId,
+                                useExplicitParent = true
+                            )
+                        }
+                    )
+                }
+
+                AppOverlayMode.QR_SCANNER -> {
+                    QrScannerScreen(
+                        isConnecting = uiState.isConnecting,
+                        onQrDetected = { rawQr ->
+                            viewModel.connectWithQr(rawQr) {
+                                showQrScanner = false
+                                viewModel.clearDrawerDestination()
+                            }
+                        },
+                        onClose = { showQrScanner = false }
+                    )
+                }
+
+                AppOverlayMode.FILE_PREVIEW -> {
+                    val item = uiState.previewFile ?: lastPreviewFile
+                    if (item != null) {
+                        val activeLocalFile = if (uiState.previewFile != null) uiState.previewLocalFile else lastPreviewLocalFile
+                        val activeStreamInfo = if (uiState.previewFile != null) uiState.previewStreamInfo else lastPreviewStreamInfo
+                        val activeGuestMode = if (uiState.previewFile != null) uiState.isGuestPreview else lastIsGuestPreview
+                        val activeQuality = NetworkQualityManager.resolveDownloadQuality(uiState.config, uiState.networkStatus)
+                        val adaptiveLabel = if (activeQuality != DownloadQuality.ORIGINAL && uiState.config.activeMode == StorageMode.SELF_HOSTED) {
+                            activeQuality.label
+                        } else null
+                        FilePreviewScreen(
+                            fileItem = item,
+                            localFile = activeLocalFile,
+                            streamInfo = activeStreamInfo,
+                            isLoading = uiState.isLoadingPreview,
+                            isGuestMode = activeGuestMode,
+                            isReadOnly = uiState.config.readOnlyMode,
+                            adaptiveQualityLabel = adaptiveLabel,
+                            onClose = { viewModel.closeFilePreview() },
+                            onToggleStar = { viewModel.toggleStar(item.id) },
+                            onShare = { shareTargetItemId = item.id },
+                            onOpenWith = {
+                                openWithExternalApp(
+                                    item = item,
+                                    directLocalFile = if (activeGuestMode) activeLocalFile else null
+                                )
+                            },
+                            onExport = {
+                                pendingExportItem = item
+                                pendingExportDirectFile = if (activeGuestMode) activeLocalFile else null
+                                exportFileLauncher.launch(item.name)
+                            },
+                            onSaveText = { newText -> viewModel.updateTextNote(item.id, newText) },
+                            onOpenVersions = { viewModel.openVersionHistory(item) },
+                            onOpenComments = { commentsTargetItem = item },
+                            onOpenAccess = { accessTargetItem = item },
+                            siblingItems = uiState.displayedItems,
+                            onActiveSiblingChange = { sibling -> viewModel.openFilePreview(sibling) }
                         )
                     }
-                )
-            }
+                }
 
-            showQrScanner -> {
-                QrScannerScreen(
-                    isConnecting = uiState.isConnecting,
-                    onQrDetected = { rawQr ->
-                        viewModel.connectWithQr(rawQr) {
-                            showQrScanner = false
-                            viewModel.clearDrawerDestination()
-                        }
-                    },
-                    onClose = { showQrScanner = false }
-                )
-            }
-
-            uiState.previewFile != null -> {
-                val item = uiState.previewFile!!
-                val activeQuality = NetworkQualityManager.resolveDownloadQuality(uiState.config, uiState.networkStatus)
-                val adaptiveLabel = if (activeQuality != DownloadQuality.ORIGINAL && uiState.config.activeMode == StorageMode.SELF_HOSTED) {
-                    activeQuality.label
-                } else null
-                FilePreviewScreen(
-                    fileItem = item,
-                    localFile = uiState.previewLocalFile,
-                    streamInfo = uiState.previewStreamInfo,
-                    isLoading = uiState.isLoadingPreview,
-                    isGuestMode = uiState.isGuestPreview,
-                    isReadOnly = uiState.config.readOnlyMode,
-                    adaptiveQualityLabel = adaptiveLabel,
-                    onClose = { viewModel.closeFilePreview() },
-                    onToggleStar = { viewModel.toggleStar(item.id) },
-                    onShare = { shareTargetItemId = item.id },
-                    onOpenWith = {
-                        openWithExternalApp(
-                            item = item,
-                            directLocalFile = if (uiState.isGuestPreview) uiState.previewLocalFile else null
-                        )
-                    },
-                    onExport = {
-                        pendingExportItem = item
-                        pendingExportDirectFile = if (uiState.isGuestPreview) uiState.previewLocalFile else null
-                        exportFileLauncher.launch(item.name)
-                    },
-                    onSaveText = { newText -> viewModel.updateTextNote(item.id, newText) },
-                    onOpenVersions = { viewModel.openVersionHistory(item) },
-                    onOpenComments = { commentsTargetItem = item },
-                    onOpenAccess = { accessTargetItem = item },
-                    siblingItems = uiState.displayedItems,
-                    onActiveSiblingChange = { sibling -> viewModel.openFilePreview(sibling) }
-                )
-            }
-
-            else -> {
+                AppOverlayMode.DRIVE -> {
                 ModalNavigationDrawer(
                     drawerState = drawerState,
                     drawerContent = {
@@ -589,46 +630,42 @@ fun PocketDriveApp(
                                             DrawerDestination.SETTINGS,
                                             DrawerDestination.GUEST_SHARE
                                         )
-                                    if (!isExpandedScreen && !hideFab) {
+                                    AnimatedVisibility(
+                                        visible = !isExpandedScreen && !hideFab,
+                                        enter = scaleIn(
+                                            initialScale = 0.65f,
+                                            animationSpec = DriveMotion.bouncySpring()
+                                        ) + fadeIn(DriveMotion.expressiveEffectsFast()),
+                                        exit = scaleOut(
+                                            targetScale = 0.65f,
+                                            animationSpec = DriveMotion.expressiveSpatialFast()
+                                        ) + fadeOut(DriveMotion.expressiveEffectsFast())
+                                    ) {
                                         val fabElevation = androidx.compose.material3.FloatingActionButtonDefaults.elevation(
                                             defaultElevation = 3.dp,
                                             pressedElevation = 6.dp
                                         )
-                                        if (uiState.selectedTab == DriveTab.FILES || uiState.selectedTab == DriveTab.HOME) {
-                                            ExtendedFloatingActionButton(
-                                                expanded = isFabExpanded,
-                                                onClick = {
-                                                    performHaptic(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
-                                                    showNewSheet = true
-                                                },
-                                                shape = RoundedCornerShape(18.dp),
-                                                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                elevation = fabElevation,
-                                                icon = { Icon(Icons.Filled.Add, contentDescription = null) },
-                                                text = {
-                                                    Text(
-                                                        text = strings.actionNew,
-                                                        style = MaterialTheme.typography.labelLarge
-                                                    )
-                                                },
-                                                modifier = Modifier.testTag("drive_new_fab")
-                                            )
-                                        } else {
-                                            FloatingActionButton(
-                                                onClick = {
-                                                    performHaptic(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
-                                                    showNewSheet = true
-                                                },
-                                                shape = RoundedCornerShape(18.dp),
-                                                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                elevation = fabElevation,
-                                                modifier = Modifier.testTag("drive_new_fab")
-                                            ) {
-                                                Icon(Icons.Filled.Add, contentDescription = strings.actionNew)
-                                            }
-                                        }
+                                        val showExtended = isFabExpanded &&
+                                            (uiState.selectedTab == DriveTab.FILES || uiState.selectedTab == DriveTab.HOME)
+                                        ExtendedFloatingActionButton(
+                                            expanded = showExtended,
+                                            onClick = {
+                                                performHaptic(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                                showNewSheet = true
+                                            },
+                                            shape = RoundedCornerShape(18.dp),
+                                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            elevation = fabElevation,
+                                            icon = { Icon(Icons.Filled.Add, contentDescription = strings.actionNew) },
+                                            text = {
+                                                Text(
+                                                    text = strings.actionNew,
+                                                    style = MaterialTheme.typography.labelLarge
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("drive_new_fab")
+                                        )
                                     }
                                 }
                             ) { innerPadding ->
@@ -652,27 +689,37 @@ fun PocketDriveApp(
                                                 .fillMaxSize()
                                         }
                                     ) {
-                                        when (uiState.drawerDestination) {
+                                        AnimatedContent(
+                                            targetState = uiState.drawerDestination,
+                                            contentKey = { it.routeBucket() },
+                                            transitionSpec = {
+                                                val fromSub = initialState.isSubScreenDestination()
+                                                val toSub = targetState.isSubScreenDestination()
+                                                when {
+                                                    !fromSub && toSub -> DriveMotion.sharedAxisX(forward = true)
+                                                    fromSub && !toSub -> DriveMotion.sharedAxisX(forward = false)
+                                                    else -> DriveMotion.fadeThrough()
+                                                }
+                                            },
+                                            label = "drawer_destination_transition"
+                                        ) { currentDest ->
+                                        when (currentDest) {
                                             DrawerDestination.SERVER_HUB -> {
                                                 ServerHubScreen(
                                                     uiState = uiState,
-                                                    composeYamlPreview = composeYamlPreview,
                                                     onBack = { viewModel.clearDrawerDestination() },
-                                                    onConnectManual = viewModel::connectManual,
+                                                    onSignIn = viewModel::signIn,
+                                                    onOpenBrowserAuth = {
+                                                        openExternalUrl(viewModel.startBrowserAuth())
+                                                    },
+                                                    onSignInWithCode = viewModel::signInWithCode,
                                                     onScanQrClick = { showQrScanner = true },
+                                                    onOpenWebDrive = {
+                                                        openExternalUrl(com.lateinlabs.pocketdrive.data.remote.BackendConfig.webDashboardUrl)
+                                                    },
                                                     onDisconnect = viewModel::disconnectServer,
                                                     onSwitchLocalVault = viewModel::switchToLocalVault,
-                                                    onSyncNow = viewModel::triggerSyncNow,
-                                                    onSaveToDownloadsClick = viewModel::saveServerBundleToDownloads,
-                                                    onShareZipClick = ::shareServerZipBundle,
-                                                    onSaveAsZipClick = {
-                                                        exportServerZipLauncher.launch("pocketdrive-server.zip")
-                                                    },
-                                                    onCopyComposeSnippet = {
-                                                        viewModel.postMessage("Copied docker-compose.yml")
-                                                    },
-                                                    onPingGrpc = viewModel::pingGrpcNow,
-                                                    onSyncGrpc = viewModel::syncViaGrpcNow
+                                                    onSyncNow = viewModel::triggerSyncNow
                                                 )
                                             }
 
@@ -730,8 +777,9 @@ fun PocketDriveApp(
                                                         viewModel.openDrawerDestination(DrawerDestination.SYNC_QUEUE)
                                                     },
                                                     onSyncNow = viewModel::triggerSyncNow,
-                                                    onDownloadServerToDownloads = viewModel::saveServerBundleToDownloads,
-                                                    onShareServerZip = ::shareServerZipBundle,
+                                                    onOpenWebDrive = {
+                                                        openExternalUrl(com.lateinlabs.pocketdrive.data.remote.BackendConfig.webDashboardUrl)
+                                                    },
                                                     onThemeChange = viewModel::setThemeMode,
                                                     onColorPresetChange = viewModel::setColorPreset,
                                                     onHapticsChange = viewModel::setHapticsEnabled,
@@ -757,11 +805,7 @@ fun PocketDriveApp(
                                                     },
                                                     evictableCacheBytes = uiState.evictableCacheBytes,
                                                     onLruCacheLimitChange = viewModel::setLruCacheLimitBytes,
-                                                    onTrimCacheNow = viewModel::trimLruCacheNow,
-                                                    onFilesOriginUrlChange = viewModel::setFilesOriginUrl,
-                                                    onSignedUrlsChange = viewModel::setSignedUrlsEnabled,
-                                                    onMimeSniffingStrictChange = viewModel::setMimeSniffingStrict,
-                                                    onOpenRustSpec = { showRustSpecDialog = true }
+                                                    onTrimCacheNow = viewModel::trimLruCacheNow
                                                 )
                                             }
 
@@ -834,34 +878,43 @@ fun PocketDriveApp(
                                                         Box(modifier = Modifier.weight(0.58f)) {
                                                             browserContent()
                                                         }
-                                                        TabletDetailPane(
-                                                            item = uiState.tabletSelectedItem,
-                                                            isReadOnly = uiState.config.readOnlyMode,
-                                                            onClose = { viewModel.selectTabletDetailItem(null) },
-                                                            onOpenFullPreview = { viewModel.openFilePreview(it) },
-                                                            onToggleStar = { viewModel.toggleStar(it.id) },
-                                                            onToggleOffline = { viewModel.toggleOfflinePin(it.id) },
-                                                            onShare = { shareTargetItemId = it.id },
-                                                            onExport = {
-                                                                pendingExportItem = it
-                                                                exportFileLauncher.launch(it.name)
-                                                            },
-                                                            onOpenVersions = { viewModel.openVersionHistory(it) },
-                                                            onResolveConflict = { viewModel.openConflictResolver(it) },
-                                                            onToggleSpam = {
-                                                                if (it.isSpam || uiState.drawerDestination == DrawerDestination.SPAM) {
-                                                                    viewModel.removeFromSpam(it.id)
-                                                                } else {
-                                                                    viewModel.markAsSpam(it.id)
-                                                                }
-                                                            },
-                                                            modifier = Modifier.weight(0.42f)
-                                                        )
+                                                        AnimatedContent(
+                                                            targetState = uiState.tabletSelectedItem,
+                                                            contentKey = { it?.id },
+                                                            transitionSpec = { DriveMotion.fadeThrough() },
+                                                            modifier = Modifier.weight(0.42f),
+                                                            label = "tablet_detail_pane_transition"
+                                                        ) { detailItem ->
+                                                            TabletDetailPane(
+                                                                item = detailItem,
+                                                                isReadOnly = uiState.config.readOnlyMode,
+                                                                onClose = { viewModel.selectTabletDetailItem(null) },
+                                                                onOpenFullPreview = { viewModel.openFilePreview(it) },
+                                                                onToggleStar = { viewModel.toggleStar(it.id) },
+                                                                onToggleOffline = { viewModel.toggleOfflinePin(it.id) },
+                                                                onShare = { shareTargetItemId = it.id },
+                                                                onExport = {
+                                                                    pendingExportItem = it
+                                                                    exportFileLauncher.launch(it.name)
+                                                                },
+                                                                onOpenVersions = { viewModel.openVersionHistory(it) },
+                                                                onResolveConflict = { viewModel.openConflictResolver(it) },
+                                                                onToggleSpam = {
+                                                                    if (it.isSpam || uiState.drawerDestination == DrawerDestination.SPAM) {
+                                                                        viewModel.removeFromSpam(it.id)
+                                                                    } else {
+                                                                        viewModel.markAsSpam(it.id)
+                                                                    }
+                                                                },
+                                                                modifier = Modifier.fillMaxSize()
+                                                            )
+                                                        }
                                                     }
                                                 } else {
                                                     browserContent()
                                                 }
                                             }
+                                        }
                                         }
                                     }
                                 }
@@ -870,6 +923,7 @@ fun PocketDriveApp(
                     }
                 }
             }
+        }
         }
 
         if (showAccountOverlay) {
@@ -1201,12 +1255,6 @@ fun PocketDriveApp(
             )
         }
 
-        if (showRustSpecDialog) {
-            RustBlueprintSpecDialog(
-                specContent = rustSpecPreview,
-                onDismiss = { showRustSpecDialog = false }
-            )
-        }
 
         if (incomingShare != null && !incomingShare.isEmpty) {
             SaveToDriveDialog(

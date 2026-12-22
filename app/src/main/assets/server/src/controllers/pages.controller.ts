@@ -6,7 +6,7 @@ export function dashboardHtml(): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>PocketDrive Self-Hosted Server</title>
+  <title>PocketDrive</title>
   <style>
     :root {
       --bg: #f0f4f9;
@@ -245,10 +245,13 @@ export function dashboardHtml(): string {
 </head>
 <body>
   <div id="authSection" class="auth-shell">
-    <h1>PocketDrive Server</h1>
-    <p>Sign in or claim your admin account to view your Recharts storage breakdown and generate a QR quick-connect code for Android.</p>
-    <label>Username or email</label>
-    <input id="username" placeholder="alex" autocomplete="username" />
+    <h1>PocketDrive</h1>
+    <p id="authSubtitle">Sign in or create your account in the browser. New accounts are always created here on PocketDrive Web.</p>
+    <div id="appAuthBanner" class="hidden" style="margin-top:12px;padding:10px 12px;border-radius:12px;background:var(--primary-soft);color:var(--primary);font-size:13px;font-weight:600;">
+      Sign in or create an account to link your PocketDrive Android app.
+    </div>
+    <label>Email or username</label>
+    <input id="username" placeholder="alex or alex@example.com" autocomplete="username" />
     <label>Password</label>
     <input id="password" type="password" placeholder="At least 8 characters" autocomplete="current-password" />
     <div id="passcodeWrap" class="hidden">
@@ -257,9 +260,27 @@ export function dashboardHtml(): string {
     </div>
     <div class="auth-actions">
       <button id="loginBtn">Sign In</button>
-      <button id="registerBtn" class="secondary">Create / Claim Account</button>
+      <button id="registerBtn" class="secondary">Create Account</button>
     </div>
     <div id="authMsg" class="msg"></div>
+  </div>
+
+  <div id="appApproveSection" class="auth-shell hidden">
+    <h1>Link PocketDrive App</h1>
+    <p id="approveSubtitle">You are signed in. Tap below to authorize your Android app or enter this one-time code.</p>
+    <div class="qr-box">
+      <div style="font-size:11px;font-weight:700;color:var(--muted);letter-spacing:0.06em;text-transform:uppercase;">One-time sign-in code</div>
+      <div id="approveCode" class="mono" style="font-size:26px;font-weight:800;letter-spacing:0.12em;margin:8px 0 12px;color:var(--primary);">&mdash;</div>
+      <img id="approveQrImg" alt="App Sign-In QR Code" width="190" height="190" />
+      <div style="margin-top:14px;display:flex;flex-wrap:wrap;gap:8px;justify-content:center;">
+        <a id="openAppBtn" href="#" style="text-decoration:none;"><button type="button">Open PocketDrive App</button></a>
+        <button id="copyCodeBtn" class="secondary" type="button">Copy Code</button>
+      </div>
+      <div style="margin-top:10px;">
+        <button id="continueToWebBtn" class="secondary" type="button">Open Web Dashboard</button>
+      </div>
+    </div>
+    <div id="approveMsg" class="msg"></div>
   </div>
 
   <div id="dashboardSection" class="dash-shell hidden">
@@ -443,7 +464,7 @@ export function dashboardHtml(): string {
       return (val / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
     }
 
-    fetch('/api/auth/status').then(r => r.json()).then(st => {
+    fetch('/api/v1/auth/status').then(r => r.json()).then(st => {
       if (st.passcodeConfigured) passcodeWrap.classList.remove('hidden');
     }).catch(() => {});
 
@@ -678,17 +699,76 @@ export function dashboardHtml(): string {
       }
     }
 
+    const urlParams = new URLSearchParams(window.location.search);
+    const challengeParam = urlParams.get('code_challenge') || '';
+    const stateParam = urlParams.get('state') || '';
+    const hasAppChallenge = Boolean(challengeParam && stateParam);
+    if (hasAppChallenge) {
+      const banner = document.getElementById('appAuthBanner');
+      if (banner) banner.classList.remove('hidden');
+    }
+
+    async function showAppApproval() {
+      const approveSection = document.getElementById('appApproveSection');
+      const approveMsg = document.getElementById('approveMsg');
+      authSection.classList.add('hidden');
+      dashboardSection.classList.add('hidden');
+      approveSection.classList.remove('hidden');
+      try {
+        const res = await fetch('/api/v1/auth/app-challenge/approve', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + sessionToken,
+            'X-PocketDrive-Client': 'web'
+          },
+          body: JSON.stringify({ codeChallenge: challengeParam, state: stateParam })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Could not authorize app');
+        document.getElementById('approveCode').textContent = data.displayCode;
+        document.getElementById('approveQrImg').src = data.qrDataUrl;
+        const openBtn = document.getElementById('openAppBtn');
+        openBtn.href = data.deepLink;
+        document.getElementById('copyCodeBtn').onclick = () => {
+          if (navigator.clipboard) navigator.clipboard.writeText(data.displayCode).catch(() => {});
+          approveMsg.style.color = '#137333';
+          approveMsg.textContent = 'Copied ' + data.displayCode;
+        };
+      } catch (err) {
+        approveMsg.textContent = err && err.message ? err.message : 'Authorization failed';
+      }
+    }
+
+    const continueToWebBtn = document.getElementById('continueToWebBtn');
+    if (continueToWebBtn) {
+      continueToWebBtn.onclick = async () => {
+        document.getElementById('appApproveSection').classList.add('hidden');
+        dashboardSection.classList.remove('hidden');
+        connectGrpcLiveStream();
+        await Promise.all([loadQr(), loadStorageBreakdown()]);
+      };
+    }
+
     async function authenticate(endpoint) {
       authMsg.textContent = '';
       const identifier = document.getElementById('username').value.trim();
       const password = document.getElementById('password').value;
       const adminPasscode = document.getElementById('adminPasscode').value;
       const payload = endpoint.endsWith('/register')
-        ? { username: identifier, password, adminPasscode }
+        ? {
+            username: identifier.includes('@') ? '' : identifier,
+            email: identifier.includes('@') ? identifier : '',
+            password,
+            adminPasscode
+          }
         : { identifier, username: identifier, password };
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-PocketDrive-Client': 'web'
+        },
         body: JSON.stringify(payload)
       });
       const data = await res.json();
@@ -697,7 +777,11 @@ export function dashboardHtml(): string {
         return;
       }
       sessionToken = data.token;
-      document.getElementById('welcomeText').textContent = 'Signed in as ' + (data.user.username || data.user.email || data.user.name);
+      document.getElementById('welcomeText').textContent = 'Signed in as ' + (data.user.displayName || data.user.username);
+      if (hasAppChallenge) {
+        await showAppApproval();
+        return;
+      }
       authSection.classList.add('hidden');
       dashboardSection.classList.remove('hidden');
       connectGrpcLiveStream();
@@ -706,7 +790,7 @@ export function dashboardHtml(): string {
 
     async function loadQr() {
       if (!sessionToken) return;
-      const res = await fetch('/api/auth/pair-token', {
+      const res = await fetch('/api/v1/auth/pair-token', {
         method: 'POST',
         headers: { 'Authorization': 'Bearer ' + sessionToken }
       });
@@ -715,8 +799,8 @@ export function dashboardHtml(): string {
       document.getElementById('qrImg').src = data.qrDataUrl;
     }
 
-    document.getElementById('loginBtn').onclick = () => authenticate('/api/auth/login');
-    document.getElementById('registerBtn').onclick = () => authenticate('/api/auth/register');
+    document.getElementById('loginBtn').onclick = () => authenticate('/api/v1/auth/login');
+    document.getElementById('registerBtn').onclick = () => authenticate('/api/v1/auth/register');
     document.getElementById('refreshQrBtn').onclick = loadQr;
     document.getElementById('refreshAllBtn').onclick = () => Promise.all([loadQr(), loadStorageBreakdown(), fetchGrpcStatus()]);
     const grpcHeaderBadge = document.getElementById('grpcHeaderBadge');
@@ -724,11 +808,16 @@ export function dashboardHtml(): string {
     const grpcPingBtn = document.getElementById('grpcPingBtn');
     if (grpcPingBtn) grpcPingBtn.onclick = sendGrpcBinaryPing;
     document.getElementById('logoutBtn').onclick = () => {
+      const tok = sessionToken;
+      if (tok) {
+        fetch('/api/v1/auth/logout', { method: 'POST', headers: { 'Authorization': 'Bearer ' + tok } }).catch(() => {});
+      }
       if (grpcEventSource) { try { grpcEventSource.close(); } catch {} grpcEventSource = null; }
       if (grpcPollTimer) { clearInterval(grpcPollTimer); grpcPollTimer = null; }
       sessionToken = null;
       latestBreakdown = null;
       dashboardSection.classList.add('hidden');
+      document.getElementById('appApproveSection').classList.add('hidden');
       authSection.classList.remove('hidden');
     };
   </script>
@@ -740,5 +829,8 @@ export function registerPagesRoutes(app: Express): void {
   app.get('/', (_req, res) => {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(dashboardHtml());
+  });
+  app.get('/auth/app', (req, res) => {
+    res.redirect(302, '/' + (req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : '?mode=register'));
   });
 }

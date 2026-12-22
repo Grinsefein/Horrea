@@ -133,27 +133,23 @@ class GrpcSyncTest {
             PocketDriveTheme {
                 ServerHubScreen(
                     uiState = state,
-                    composeYamlPreview = "services:\n  pocketdrive:",
                     onBack = {},
-                    onConnectManual = { _, _, _, _, _ -> },
+                    onSignIn = { _, _ -> },
+                    onOpenBrowserAuth = {},
+                    onSignInWithCode = {},
                     onScanQrClick = {},
+                    onOpenWebDrive = {},
                     onDisconnect = {},
                     onSwitchLocalVault = {},
-                    onSyncNow = {},
-                    onSaveToDownloadsClick = {},
-                    onShareZipClick = {},
-                    onSaveAsZipClick = {},
-                    onCopyComposeSnippet = {}
+                    onSyncNow = {}
                 )
             }
         }
-        composeRule.onNodeWithTag("server_grpc_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("account_status_card").assertIsDisplayed()
         composeRule.onNodeWithTag("grpc_header_badge").assertIsDisplayed()
-        composeRule.onNodeWithText("H2 · 2").assertIsDisplayed()
-        composeRule.onNodeWithText("grpc://192.168.1.50:50051").assertIsDisplayed()
-        composeRule.onNodeWithText("14 ms").assertIsDisplayed()
-        composeRule.onNodeWithTag("ping_grpc_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("sync_grpc_button").assertIsDisplayed()
+        composeRule.onNodeWithText("Syncing…").assertIsDisplayed()
+        composeRule.onNodeWithTag("account_sync_now_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("open_web_drive_button").assertIsDisplayed()
     }
 
     @Test
@@ -189,6 +185,6 @@ class GrpcSyncTest {
             }
         }
         composeRule.onNodeWithTag("app_grpc_status_badge").assertIsDisplayed()
-        composeRule.onNodeWithText("H2 9ms").assertIsDisplayed()
+        composeRule.onNodeWithText("Live 9ms").assertIsDisplayed()
     }
 }

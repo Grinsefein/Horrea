@@ -23,7 +23,9 @@ import com.lateinlabs.pocketdrive.data.local.ViewLayout
 import com.lateinlabs.pocketdrive.data.grpc.GrpcConnectionStatus
 import com.lateinlabs.pocketdrive.data.grpc.GrpcSyncClient
 import com.lateinlabs.pocketdrive.data.network.NetworkStatusSnapshot
+import com.lateinlabs.pocketdrive.data.remote.BackendConfig
 import com.lateinlabs.pocketdrive.data.remote.DriveApiClientFactory
+import com.lateinlabs.pocketdrive.data.remote.PendingBrowserAuth
 import com.lateinlabs.pocketdrive.data.remote.PublicShareInfoResponse
 import com.lateinlabs.pocketdrive.data.remote.PublicShareItemDto
 import com.lateinlabs.pocketdrive.data.repository.ConflictChoice
@@ -64,6 +66,7 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
     private val grpcClient = GrpcSyncClient()
     private var previewJob: Job? = null
     private var activePreviewId: String? = null
+    private var pendingBrowserAuth: PendingBrowserAuth? = null
 
     init {
         viewModelScope.launch {
@@ -1169,23 +1172,21 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun connectManual(
-        serverUrl: String,
-        username: String,
-        password: String,
-        isRegister: Boolean,
-        adminPasscode: String?
-    ) {
+    fun signIn(username: String, password: String) {
         viewModelScope.launch {
             transientFlow.update { it.copy(isConnecting = true, errorBanner = null) }
-            repository.connectWithCredentials(serverUrl, username, password, isRegister, adminPasscode)
+            repository.connectWithCredentials(
+                rawUrl = BackendConfig.baseUrl,
+                username = username,
+                password = password
+            )
                 .onSuccess {
                     folderStackFlow.value = listOf(FolderCrumb(null, "My Drive"))
                     transientFlow.update {
                         it.copy(
                             isConnecting = false,
                             errorBanner = null,
-                            snackbarEvent = SnackbarEvent(message = "Signed in to server")
+                            snackbarEvent = SnackbarEvent(message = "Signed in to PocketDrive")
                         )
                     }
                 }
@@ -1193,10 +1194,76 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
                     transientFlow.update {
                         it.copy(
                             isConnecting = false,
-                            errorBanner = "Couldn't connect to server · ${err.message ?: "Check URL or credentials"}"
+                            errorBanner = "Couldn't sign in · ${err.message ?: "Check your email and password"}"
                         )
                     }
                 }
+        }
+    }
+
+    fun startBrowserAuth(): String {
+        val session = repository.createBrowserAuthSession(BackendConfig.baseUrl)
+        pendingBrowserAuth = session
+        return session.authUrl
+    }
+
+    fun signInWithCode(code: String) {
+        viewModelScope.launch {
+            transientFlow.update { it.copy(isConnecting = true, errorBanner = null) }
+            repository.signInWithCode(code, BackendConfig.baseUrl)
+                .onSuccess {
+                    folderStackFlow.value = listOf(FolderCrumb(null, "My Drive"))
+                    transientFlow.update {
+                        it.copy(
+                            isConnecting = false,
+                            errorBanner = null,
+                            snackbarEvent = SnackbarEvent(message = "Signed in to PocketDrive")
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    transientFlow.update {
+                        it.copy(
+                            isConnecting = false,
+                            errorBanner = "Couldn't verify code · ${err.message ?: "Request a new code on PocketDrive Web"}"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun handleAuthDeepLink(uri: Uri) {
+        val code = uri.getQueryParameter("code").orEmpty()
+        val state = uri.getQueryParameter("state").orEmpty()
+        val pairCode = uri.getQueryParameter("pairCode").orEmpty()
+        if (code.isNotBlank() && state.isNotBlank()) {
+            val expected = pendingBrowserAuth
+            pendingBrowserAuth = null
+            viewModelScope.launch {
+                transientFlow.update { it.copy(isConnecting = true, errorBanner = null) }
+                repository.completeBrowserAuth(code, state, expected, BackendConfig.baseUrl)
+                    .onSuccess {
+                        folderStackFlow.value = listOf(FolderCrumb(null, "My Drive"))
+                        drawerDestFlow.value = null
+                        transientFlow.update {
+                            it.copy(
+                                isConnecting = false,
+                                errorBanner = null,
+                                snackbarEvent = SnackbarEvent(message = "Signed in via browser")
+                            )
+                        }
+                    }
+                    .onFailure { err ->
+                        transientFlow.update {
+                            it.copy(
+                                isConnecting = false,
+                                errorBanner = "Browser sign-in failed · ${err.message ?: "Please try again"}"
+                            )
+                        }
+                    }
+            }
+        } else if (pairCode.isNotBlank()) {
+            signInWithCode(pairCode)
         }
     }
 
@@ -1284,7 +1351,7 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             folderStackFlow.value = listOf(FolderCrumb(null, "My Drive"))
             repository.disconnectServer()
-            postMessage("Signed out of server")
+            postMessage("Signed out of PocketDrive")
         }
     }
 
@@ -1528,7 +1595,7 @@ class DriveViewModel(application: Application) : AndroidViewModel(application) {
     fun syncViaGrpcNow() {
         val cfg = uiState.value.config
         if (cfg.activeMode != StorageMode.SELF_HOSTED || cfg.serverUrl.isBlank()) {
-            postMessage("Connect to a self-hosted server to start gRPC sync")
+            postMessage("Sign in to start real-time sync")
             return
         }
         viewModelScope.launch {

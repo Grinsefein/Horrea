@@ -119,7 +119,7 @@ fun QrScannerScreen(
                         modifier = Modifier.size(56.dp)
                     )
                     Text(
-                        text = "Camera access is needed to scan your self-hosted server's pairing QR code.",
+                        text = "Camera access is needed to scan your PocketDrive Web sign-in QR code.",
                         style = MaterialTheme.typography.bodyLarge,
                         textAlign = TextAlign.Center
                     )
@@ -144,7 +144,7 @@ fun QrScannerScreen(
                         .padding(bottom = 36.dp, start = 24.dp, end = 24.dp)
                 ) {
                     Text(
-                        text = "Point at the QR code shown on your PocketDrive Server web dashboard",
+                        text = "Point at the QR code shown on PocketDrive Web",
                         color = Color.White,
                         style = MaterialTheme.typography.bodyMedium,
                         textAlign = TextAlign.Center,

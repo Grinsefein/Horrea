@@ -114,6 +114,16 @@ import com.lateinlabs.pocketdrive.ui.theme.DriveMotion
 import com.lateinlabs.pocketdrive.ui.theme.LocalDriveColors
 import java.io.File
 
+private data class BrowserTransitionKey(
+    val folderId: String?,
+    val folderDepth: Int,
+    val selectedTab: DriveTab,
+    val homeSubTab: HomeSubTab,
+    val filesSubTab: FilesSubTab,
+    val drawerDestination: DrawerDestination?,
+    val viewLayout: ViewLayout
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DriveBrowserContent(
@@ -287,7 +297,11 @@ fun DriveBrowserContent(
                 onDismiss = onDismissDownloadProgress
             )
 
-            if (uiState.drawerDestination == DrawerDestination.TRASH && items.isNotEmpty() && !uiState.config.readOnlyMode) {
+            AnimatedVisibility(
+                visible = uiState.drawerDestination == DrawerDestination.TRASH && items.isNotEmpty() && !uiState.config.readOnlyMode,
+                enter = expandVertically(DriveMotion.expressiveIntSize()) + fadeIn(DriveMotion.expressiveEffectsFast()),
+                exit = shrinkVertically(DriveMotion.intSizeSpring()) + fadeOut(DriveMotion.expressiveEffectsFast())
+            ) {
                 val retentionDays = uiState.config.trashRetentionDays.coerceIn(1, 365)
                 val nowMs = System.currentTimeMillis()
                 val totalTrashBytes = remember(items) {
@@ -317,12 +331,20 @@ fun DriveBrowserContent(
                     onEmptyTrash = onEmptyTrash
                 )
             }
-            if (uiState.drawerDestination == DrawerDestination.SPAM && items.isNotEmpty() && !uiState.config.readOnlyMode) {
+            AnimatedVisibility(
+                visible = uiState.drawerDestination == DrawerDestination.SPAM && items.isNotEmpty() && !uiState.config.readOnlyMode,
+                enter = expandVertically(DriveMotion.expressiveIntSize()) + fadeIn(DriveMotion.expressiveEffectsFast()),
+                exit = shrinkVertically(DriveMotion.intSizeSpring()) + fadeOut(DriveMotion.expressiveEffectsFast())
+            ) {
                 SpamHeaderBanner(onEmptySpam = onEmptySpam)
             }
             val isOfflineView = uiState.drawerDestination == DrawerDestination.OFFLINE ||
                 (uiState.drawerDestination == null && uiState.selectedTab == DriveTab.FILES && uiState.filesSubTab == FilesSubTab.OFFLINE)
-            if (isOfflineView) {
+            AnimatedVisibility(
+                visible = isOfflineView,
+                enter = expandVertically(DriveMotion.expressiveIntSize()) + fadeIn(DriveMotion.expressiveEffectsFast()),
+                exit = shrinkVertically(DriveMotion.intSizeSpring()) + fadeOut(DriveMotion.expressiveEffectsFast())
+            ) {
                 OfflineCacheStatusBanner(
                     summary = uiState.offlineCacheSummary,
                     isOnline = uiState.networkStatus.isConnected,
@@ -331,7 +353,11 @@ fun DriveBrowserContent(
                 )
             }
 
-            if (showBreadcrumbs) {
+            AnimatedVisibility(
+                visible = showBreadcrumbs,
+                enter = expandVertically(DriveMotion.expressiveIntSize()) + fadeIn(DriveMotion.expressiveEffectsFast()),
+                exit = shrinkVertically(DriveMotion.intSizeSpring()) + fadeOut(DriveMotion.expressiveEffectsFast())
+            ) {
                 FolderBreadcrumbBar(
                     crumbs = uiState.folderStack.map { it.name },
                     onCrumbClick = onCrumbClick
@@ -356,19 +382,40 @@ fun DriveBrowserContent(
                 onSelectModeClick = onEnterSelectMode
             )
 
+            val browserTransitionState = BrowserTransitionKey(
+                folderId = uiState.folderStack.lastOrNull()?.id,
+                folderDepth = uiState.folderStack.size,
+                selectedTab = uiState.selectedTab,
+                homeSubTab = uiState.homeSubTab,
+                filesSubTab = uiState.filesSubTab,
+                drawerDestination = uiState.drawerDestination,
+                viewLayout = uiState.config.viewLayout
+            )
+
             AnimatedContent(
-                targetState = Triple(
-                    uiState.folderStack.lastOrNull()?.id,
-                    uiState.selectedTab to uiState.homeSubTab,
-                    uiState.drawerDestination
-                ),
+                targetState = browserTransitionState,
                 transitionSpec = {
-                    fadeIn(DriveMotion.effectsDefault()) togetherWith fadeOut(DriveMotion.effectsDefault())
+                    when {
+                        initialState.selectedTab != targetState.selectedTab ->
+                            DriveMotion.sharedAxisX(forward = targetState.selectedTab.ordinal > initialState.selectedTab.ordinal)
+                        initialState.drawerDestination != targetState.drawerDestination ->
+                            DriveMotion.fadeThrough()
+                        initialState.folderDepth != targetState.folderDepth ->
+                            DriveMotion.sharedAxisX(forward = targetState.folderDepth > initialState.folderDepth)
+                        initialState.homeSubTab != targetState.homeSubTab ->
+                            DriveMotion.sharedAxisX(forward = targetState.homeSubTab.ordinal > initialState.homeSubTab.ordinal)
+                        initialState.filesSubTab != targetState.filesSubTab ->
+                            DriveMotion.sharedAxisX(forward = targetState.filesSubTab.ordinal > initialState.filesSubTab.ordinal)
+                        initialState.viewLayout != targetState.viewLayout ->
+                            DriveMotion.fadeThrough()
+                        else ->
+                            fadeIn(DriveMotion.expressiveEffectsFast()) togetherWith fadeOut(DriveMotion.expressiveEffectsFast())
+                    }
                 },
                 label = "drive_content_transition"
-            ) { _ ->
+            ) { animState ->
                 if (items.isEmpty() && uiState.isRefreshing) {
-                    if (uiState.config.viewLayout == ViewLayout.GRID) {
+                    if (animState.viewLayout == ViewLayout.GRID) {
                         DriveGridSkeleton(count = 6)
                     } else {
                         DriveListSkeleton(count = 6)
@@ -397,11 +444,15 @@ fun DriveBrowserContent(
                                 onClick = { onItemClick(item) },
                                 onLongClick = { onItemLongClick(item) },
                                 onMoreClick = { onItemMoreClick(item) },
-                                modifier = Modifier.animateItem()
+                                modifier = Modifier.animateItem(
+                                    fadeInSpec = DriveMotion.expressiveEffectsFast(),
+                                    placementSpec = DriveMotion.expressiveIntOffset(),
+                                    fadeOutSpec = DriveMotion.expressiveEffectsFast()
+                                )
                             )
                         }
                     }
-                } else if (uiState.config.viewLayout == ViewLayout.GRID) {
+                } else if (animState.viewLayout == ViewLayout.GRID) {
                     LazyVerticalGrid(
                         state = gridState,
                         columns = GridCells.Adaptive(minSize = 160.dp),
@@ -441,9 +492,9 @@ fun DriveBrowserContent(
                                 onLongClick = { onItemLongClick(item) },
                                 onMoreClick = { onItemMoreClick(item) },
                                 modifier = Modifier.animateItem(
-                                    fadeInSpec = DriveMotion.effectsDefault(),
-                                    placementSpec = DriveMotion.bouncyIntOffset(),
-                                    fadeOutSpec = DriveMotion.effectsDefault()
+                                    fadeInSpec = DriveMotion.expressiveEffectsFast(),
+                                    placementSpec = DriveMotion.expressiveIntOffset(),
+                                    fadeOutSpec = DriveMotion.expressiveEffectsFast()
                                 )
                             )
                         }
@@ -503,9 +554,9 @@ fun DriveBrowserContent(
                                 },
                                 onDeleteForever = { onDeleteForever(item) },
                                 modifier = Modifier.animateItem(
-                                    fadeInSpec = DriveMotion.effectsDefault(),
-                                    placementSpec = DriveMotion.bouncyIntOffset(),
-                                    fadeOutSpec = DriveMotion.effectsDefault()
+                                    fadeInSpec = DriveMotion.expressiveEffectsFast(),
+                                    placementSpec = DriveMotion.expressiveIntOffset(),
+                                    fadeOutSpec = DriveMotion.expressiveEffectsFast()
                                 )
                             )
                         }

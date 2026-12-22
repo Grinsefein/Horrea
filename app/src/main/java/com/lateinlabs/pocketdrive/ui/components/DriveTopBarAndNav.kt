@@ -482,9 +482,9 @@ fun DriveTopSearchBar(
                                     )
                                     Text(
                                         text = if (uiState.grpcStatus.latencyMs > 0L && isLive) {
-                                            "H2 ${uiState.grpcStatus.latencyMs}ms"
+                                            "Live ${uiState.grpcStatus.latencyMs}ms"
                                         } else {
-                                            "gRPC"
+                                            "Live"
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.Bold,

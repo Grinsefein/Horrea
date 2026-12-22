@@ -3,6 +3,7 @@ package com.lateinlabs.pocketdrive.ui.components
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -357,13 +358,22 @@ internal fun DriveListItemRow(
             isSelected -> 0.985f
             else -> 1f
         },
-        animationSpec = DriveMotion.bouncySpring(),
+        animationSpec = DriveMotion.expressiveSpatialFast(),
         label = "row_press_selection_scale"
     )
+    val rowCorner by animateDpAsState(
+        targetValue = when {
+            isPressed -> 22.dp
+            isSelected -> 20.dp
+            else -> 16.dp
+        },
+        animationSpec = DriveMotion.dpSpringFast(),
+        label = "row_corner_morph"
+    )
     val rowBg by animateColorAsState(
-        targetValue = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+        targetValue = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.48f)
         else MaterialTheme.colorScheme.background,
-        animationSpec = DriveMotion.effectsDefault(),
+        animationSpec = DriveMotion.expressiveEffectsFast(),
         label = "row_selection_bg"
     )
 
@@ -373,6 +383,7 @@ internal fun DriveListItemRow(
         label = "row_transfer_progress"
     )
     val isPendingUpload = !item.isFolder && item.syncStatus == SyncStatus.PENDING_UPLOAD.name
+    val rowShape = RoundedCornerShape(rowCorner)
 
     Column(
         modifier = modifier
@@ -382,7 +393,11 @@ internal fun DriveListItemRow(
                 scaleY = pressScale
             }
             .padding(horizontal = 8.dp, vertical = 2.dp)
-            .clip(RoundedCornerShape(16.dp))
+            .clip(rowShape)
+            .then(
+                if (isSelected) Modifier.border(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f), rowShape)
+                else Modifier
+            )
             .background(rowBg)
             .combinedClickable(
                 interactionSource = interactionSource,
@@ -724,13 +739,23 @@ internal fun DriveGridCard(
             isSelected -> 0.96f
             else -> 1f
         },
-        animationSpec = DriveMotion.bouncySpring(),
+        animationSpec = DriveMotion.expressiveSpatialFast(),
         label = "grid_card_scale"
     )
+    val cardCorner by animateDpAsState(
+        targetValue = when {
+            isPressed -> 28.dp
+            isSelected -> 26.dp
+            else -> 22.dp
+        },
+        animationSpec = DriveMotion.dpSpringFast(),
+        label = "grid_card_corner_morph"
+    )
+    val cardShape = RoundedCornerShape(cardCorner)
     val cardContainer by animateColorAsState(
         targetValue = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
         else MaterialTheme.colorScheme.surfaceContainerLow,
-        animationSpec = DriveMotion.effectsDefault(),
+        animationSpec = DriveMotion.expressiveEffectsFast(),
         label = "grid_card_bg"
     )
     val gridDaysLeft = if (isTrashView) {
@@ -746,7 +771,7 @@ internal fun DriveGridCard(
                 scaleY = cardScale
             }
             .then(
-                if (isSelected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(22.dp))
+                if (isSelected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, cardShape)
                 else Modifier
             )
             .combinedClickable(
@@ -756,7 +781,7 @@ internal fun DriveGridCard(
                 onLongClick = onLongClick
             )
             .testTag("file_grid_${item.id}"),
-        shape = RoundedCornerShape(22.dp),
+        shape = cardShape,
         colors = CardDefaults.cardColors(containerColor = cardContainer)
     ) {
         Column {

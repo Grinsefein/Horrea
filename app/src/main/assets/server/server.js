@@ -154,15 +154,47 @@ if (!shareColumns.has('password_hash')) {
   db.exec('ALTER TABLE shares ADD COLUMN password_hash TEXT;');
 }
 
+const userColumns = new Set(db.prepare('PRAGMA table_info(users)').all().map((c) => c.name));
+if (!userColumns.has('email')) {
+  db.exec('ALTER TABLE users ADD COLUMN email TEXT;');
+}
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(email) WHERE email IS NOT NULL;');
+
+const pairCodeColumns = new Set(db.prepare('PRAGMA table_info(pair_codes)').all().map((c) => c.name));
+if (!pairCodeColumns.has('display_code')) {
+  db.exec('ALTER TABLE pair_codes ADD COLUMN display_code TEXT;');
+}
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS auth_challenges (
+    code TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    state TEXT NOT NULL,
+    display_code TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_auth_challenges_display ON auth_challenges(display_code);
+
+  CREATE TABLE IF NOT EXISTS revoked_tokens (
+    jti TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+  );
+`);
+
 // Prepared statement cache for hot-path zero-overhead execution
 const stmts = {
-  getUserById: db.prepare('SELECT id, username, display_name, role, quota_bytes FROM users WHERE id = ?'),
+  getUserById: db.prepare('SELECT id, username, email, display_name, role, quota_bytes FROM users WHERE id = ?'),
   getUserByUsername: db.prepare('SELECT * FROM users WHERE username = ?'),
+  getUserByEmail: db.prepare('SELECT * FROM users WHERE lower(email) = lower(?)'),
   getAdminCount: db.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'"),
   insertUser: db.prepare(`
-    INSERT INTO users (id, username, display_name, password_hash, role, quota_bytes, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO users (id, username, display_name, email, password_hash, role, quota_bytes, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `),
+  isTokenRevoked: db.prepare('SELECT 1 AS hit FROM revoked_tokens WHERE jti = ?'),
+  revokeToken: db.prepare('INSERT OR REPLACE INTO revoked_tokens (jti, expires_at) VALUES (?, ?)'),
   getFileByIdUser: db.prepare('SELECT * FROM files WHERE id = ? AND user_id = ?'),
   getFileByIdAnyUser: db.prepare('SELECT id, user_id FROM files WHERE id = ?'),
   getFolderByIdUser: db.prepare('SELECT id, is_trashed FROM files WHERE id = ? AND user_id = ? AND is_folder = 1'),
@@ -220,6 +252,8 @@ async function cleanupStaleTempAndCodes(maxAgeMs = 6 * 60 * 60 * 1000) {
   const cutoff = now - maxAgeMs;
   try {
     db.prepare('DELETE FROM pair_codes WHERE expires_at < ?').run(now);
+    db.prepare('DELETE FROM auth_challenges WHERE expires_at < ?').run(now);
+    db.prepare('DELETE FROM revoked_tokens WHERE expires_at < ?').run(now);
     const staleSessions = db.prepare('SELECT id, temp_path FROM upload_sessions WHERE created_at < ?').all(cutoff);
     for (const sess of staleSessions) {
       await fsp.unlink(sess.temp_path).catch(() => {});
@@ -421,13 +455,84 @@ function verifyPassword(password, storedHash) {
   return crypto.timingSafeEqual(derived, expected);
 }
 
+// In-memory brute-force protection for password login attempts
+const loginFailureBuckets = new Map();
+const LOGIN_RATE_WINDOW_MS = 5 * 60 * 1000;
+const LOGIN_RATE_MAX_ATTEMPTS = 10;
+
+function getLoginRateKey(req, identifier) {
+  const ip = String(req.ip || req.socket?.remoteAddress || 'unknown');
+  return `${ip}:${String(identifier || '').toLowerCase()}`;
+}
+
+function isLoginRateLimited(key) {
+  const entry = loginFailureBuckets.get(key);
+  if (!entry) return false;
+  if (Date.now() - entry.firstAt > LOGIN_RATE_WINDOW_MS) {
+    loginFailureBuckets.delete(key);
+    return false;
+  }
+  return entry.count >= LOGIN_RATE_MAX_ATTEMPTS;
+}
+
+function recordLoginFailure(key) {
+  const now = Date.now();
+  const entry = loginFailureBuckets.get(key);
+  if (!entry || now - entry.firstAt > LOGIN_RATE_WINDOW_MS) {
+    loginFailureBuckets.set(key, { count: 1, firstAt: now });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function clearLoginFailure(key) {
+  loginFailureBuckets.delete(key);
+}
+
+function generateShortDisplayCode() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.randomBytes(8);
+  let raw = '';
+  for (let i = 0; i < 8; i++) {
+    raw += alphabet[bytes[i] % alphabet.length];
+  }
+  return `${raw.slice(0, 4)}-${raw.slice(4)}`;
+}
+
+function normalizeDisplayCode(raw) {
+  return String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+function verifyPkceS256(verifier, expectedChallenge) {
+  if (!verifier || !expectedChallenge) return false;
+  const computed = crypto.createHash('sha256').update(String(verifier)).digest('base64url');
+  const a = Buffer.from(computed);
+  const b = Buffer.from(String(expectedChallenge));
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function serializeUser(user) {
+  return {
+    id: user.id,
+    username: user.username,
+    email: user.email || null,
+    displayName: user.display_name,
+    role: user.role
+  };
+}
+
 function signSessionToken(user) {
+  const now = Date.now();
   const payload = Buffer.from(
     JSON.stringify({
       sub: user.id,
+      jti: crypto.randomUUID(),
       username: user.username,
+      email: user.email || null,
       role: user.role,
-      exp: Date.now() + 30 * 24 * 60 * 60 * 1000
+      iat: now,
+      exp: now + 30 * 24 * 60 * 60 * 1000
     })
   ).toString('base64url');
   const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(payload).digest('base64url');
@@ -449,6 +554,9 @@ function verifySessionToken(token) {
   try {
     const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
     if (!parsed.sub || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) {
+      return null;
+    }
+    if (parsed.jti && stmts.isTokenRevoked.get(parsed.jti)) {
       return null;
     }
     return parsed;
@@ -540,7 +648,28 @@ function requireAuth(req, res, next) {
     return res.status(401).json({ error: 'User not found' });
   }
   req.user = user;
+  req.session = session;
   next();
+}
+
+function isSameOriginBrowserRequest(req) {
+  const clientHeader = String(req.headers['x-pocketdrive-client'] || '').trim().toLowerCase();
+  if (clientHeader && clientHeader !== 'web') {
+    return false;
+  }
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      const originHost = new URL(String(origin)).host.toLowerCase();
+      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+      if (requestHost && originHost !== requestHost) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 function isDescendantFolder(userId, targetFolderId, sourceFolderId) {
@@ -1668,36 +1797,65 @@ const upload = multer({
   }
 });
 
-// Health & Server Diagnostics
-app.get('/api/health', (_req, res) => {
+// Health & Server Diagnostics (supports both /api/* and /api/v1/*)
+function handleHealth(_req, res) {
   res.json({
     ok: true,
     name: 'PocketDrive Server',
-    version: '1.1.0',
+    version: '1.2.0',
     engine: 'node:sqlite-wal',
     uptimeSec: Math.round(process.uptime())
   });
-});
+}
+app.get('/api/health', handleHealth);
+app.get('/api/v1/health', handleHealth);
 
-app.get('/api/auth/status', (_req, res) => {
+function handleAuthStatus(req, res) {
   const adminCount = stmts.getAdminCount.get().cnt;
+  const baseUrl = getBaseUrl(req);
   res.json({
     needsAdminSetup: adminCount === 0 && ENV_ADMIN_PASSCODE.length === 0,
-    passcodeConfigured: ENV_ADMIN_PASSCODE.length > 0
+    passcodeConfigured: ENV_ADMIN_PASSCODE.length > 0,
+    registrationMode: 'browser_only',
+    browserAuthUrl: `${baseUrl}/auth/app`
   });
-});
+}
+app.get('/api/auth/status', handleAuthStatus);
+app.get('/api/v1/auth/status', handleAuthStatus);
 
-app.post('/api/auth/register', (req, res) => {
-  const username = String(req.body?.username || '').trim().toLowerCase();
-  const displayName = String(req.body?.displayName || username).trim();
+function handleRegister(req, res, minPasswordLen = 6) {
+  if (!isSameOriginBrowserRequest(req)) {
+    return res.status(403).json({
+      error: 'Account registration is only available in your web browser. Open PocketDrive Web to create an account.',
+      registrationMode: 'browser_only',
+      browserAuthUrl: `${getBaseUrl(req)}/auth/app`
+    });
+  }
+
+  const rawEmail = String(req.body?.email || '').trim().toLowerCase();
+  let username = String(req.body?.username || '').trim().toLowerCase();
+  if (!username && rawEmail) {
+    username = rawEmail.split('@')[0].replace(/[^a-z0-9_.-]/g, '').slice(0, 32);
+  }
+  const email = rawEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)
+    ? rawEmail
+    : (username.includes('@') && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(username) ? username : null);
+  const cleanUsername = username.includes('@')
+    ? username.split('@')[0].replace(/[^a-z0-9_.-]/g, '').slice(0, 32)
+    : username;
+
+  const displayName = String(req.body?.displayName || cleanUsername).trim();
   const password = String(req.body?.password || '');
   const adminPasscode = String(req.body?.adminPasscode || '');
 
-  if (!/^[a-z0-9_.-]{3,32}$/.test(username)) {
+  if (!/^[a-z0-9_.-]{3,32}$/.test(cleanUsername)) {
     return res.status(400).json({ error: 'Username must be 3-32 characters (letters, numbers, _, ., -).' });
   }
-  if (password.length < 6) {
-    return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+  if (rawEmail && !email) {
+    return res.status(400).json({ error: 'Enter a valid email address.' });
+  }
+  if (password.length < minPasswordLen) {
+    return res.status(400).json({ error: `Password must be at least ${minPasswordLen} characters.` });
   }
 
   const passwordHash = hashPassword(password);
@@ -1707,10 +1865,14 @@ app.post('/api/auth/register', (req, res) => {
 
   db.exec('BEGIN IMMEDIATE');
   try {
-    const existing = stmts.getUserByUsername.get(username);
+    const existing = stmts.getUserByUsername.get(cleanUsername);
     if (existing) {
       db.exec('ROLLBACK');
       return res.status(409).json({ error: 'Username already exists.' });
+    }
+    if (email && stmts.getUserByEmail.get(email)) {
+      db.exec('ROLLBACK');
+      return res.status(409).json({ error: 'Email is already registered.' });
     }
 
     const adminCount = stmts.getAdminCount.get().cnt;
@@ -1724,8 +1886,9 @@ app.post('/api/auth/register', (req, res) => {
 
     stmts.insertUser.run(
       userId,
-      username,
-      displayName || username,
+      cleanUsername,
+      displayName || cleanUsername,
+      email,
       passwordHash,
       createdRole,
       DEFAULT_QUOTA_BYTES,
@@ -1739,69 +1902,97 @@ app.post('/api/auth/register', (req, res) => {
 
   const user = {
     id: userId,
-    username,
-    display_name: displayName || username,
+    username: cleanUsername,
+    email,
+    display_name: displayName || cleanUsername,
     role: createdRole
   };
 
   const token = signSessionToken(user);
   res.status(201).json({
     token,
-    user: {
-      id: user.id,
-      username: user.username,
-      displayName: user.display_name,
-      role: user.role
-    }
+    user: serializeUser(user)
   });
-});
+}
+app.post('/api/auth/register', (req, res) => handleRegister(req, res, 6));
+app.post('/api/v1/auth/register', (req, res) => handleRegister(req, res, 8));
 
-app.post('/api/auth/login', (req, res) => {
-  const username = String(req.body?.username || '').trim().toLowerCase();
+function handleLogin(req, res) {
+  const identifier = String(req.body?.identifier || req.body?.username || req.body?.email || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
-  const user = stmts.getUserByUsername.get(username);
-  if (!user || !verifyPassword(password, user.password_hash)) {
-    return res.status(401).json({ error: 'Invalid username or password.' });
+  const rateKey = getLoginRateKey(req, identifier);
+  if (isLoginRateLimited(rateKey)) {
+    return res.status(429).json({ error: 'Too many failed sign-in attempts. Please wait a few minutes and try again.' });
   }
+  const user = identifier.includes('@')
+    ? (stmts.getUserByEmail.get(identifier) || stmts.getUserByUsername.get(identifier))
+    : stmts.getUserByUsername.get(identifier);
+  if (!user || !verifyPassword(password, user.password_hash)) {
+    recordLoginFailure(rateKey);
+    return res.status(401).json({ error: 'Invalid email/username or password.' });
+  }
+  clearLoginFailure(rateKey);
   const token = signSessionToken(user);
   res.json({
     token,
-    user: {
-      id: user.id,
-      username: user.username,
-      displayName: user.display_name,
-      role: user.role
-    }
+    user: serializeUser(user)
   });
-});
+}
+app.post('/api/auth/login', handleLogin);
+app.post('/api/v1/auth/login', handleLogin);
 
-app.post('/api/auth/pair-token', requireAuth, async (req, res) => {
+function handleMe(req, res) {
+  res.json({ user: serializeUser(req.user) });
+}
+app.get('/api/auth/me', requireAuth, handleMe);
+app.get('/api/v1/auth/me', requireAuth, handleMe);
+
+function handleLogout(req, res) {
+  if (req.session?.jti) {
+    stmts.revokeToken.run(req.session.jti, req.session.exp || (Date.now() + 30 * 24 * 60 * 60 * 1000));
+  }
+  res.json({ ok: true });
+}
+app.post('/api/auth/logout', requireAuth, handleLogout);
+app.post('/api/v1/auth/logout', requireAuth, handleLogout);
+
+async function handlePairToken(req, res) {
   db.prepare('DELETE FROM pair_codes WHERE expires_at < ?').run(Date.now());
   const code = crypto.randomBytes(20).toString('base64url');
+  const displayCode = generateShortDisplayCode();
   const expiresAt = Date.now() + 5 * 60 * 1000;
-  db.prepare('INSERT INTO pair_codes (code, user_id, expires_at) VALUES (?, ?, ?)').run(code, req.user.id, expiresAt);
+  db.prepare('INSERT INTO pair_codes (code, user_id, expires_at, display_code) VALUES (?, ?, ?, ?)')
+    .run(code, req.user.id, expiresAt, normalizeDisplayCode(displayCode));
 
   const payload = JSON.stringify({
     type: 'pocketdrive_pair',
     url: getBaseUrl(req),
-    pairCode: code
+    pairCode: code,
+    displayCode
   });
+  const deepLink = `pocketdrive://auth/callback?pairCode=${encodeURIComponent(code)}`;
   const qrDataUrl = await QRCode.toDataURL(payload, { margin: 2, width: 260 });
-  res.json({ pairCode: code, expiresAt, payload, qrDataUrl });
-});
+  res.json({ pairCode: code, displayCode, deepLink, expiresAt, payload, qrDataUrl });
+}
+app.post('/api/auth/pair-token', requireAuth, handlePairToken);
+app.post('/api/v1/auth/pair-token', requireAuth, handlePairToken);
 
-app.post('/api/auth/pair-exchange', (req, res) => {
-  const pairCode = String(req.body?.pairCode || '').trim();
-  if (!pairCode) {
-    return res.status(401).json({ error: 'Pairing code expired or invalid.' });
+function handlePairExchange(req, res) {
+  const rawPairCode = String(req.body?.pairCode || req.body?.code || '').trim();
+  const normalizedShort = normalizeDisplayCode(rawPairCode);
+  if (!rawPairCode) {
+    return res.status(401).json({ error: 'Sign-in code expired or invalid.' });
   }
   const now = Date.now();
   let redeemed = null;
   db.exec('BEGIN IMMEDIATE');
   try {
-    const record = db.prepare('SELECT * FROM pair_codes WHERE code = ?').get(pairCode);
+    let record = db.prepare('SELECT * FROM pair_codes WHERE code = ?').get(rawPairCode);
+    if (!record && normalizedShort.length >= 6) {
+      record = db.prepare('SELECT * FROM pair_codes WHERE display_code = ?').get(normalizedShort);
+    }
     if (record) {
-      db.prepare('DELETE FROM pair_codes WHERE code = ?').run(pairCode);
+      db.prepare('DELETE FROM pair_codes WHERE code = ?').run(record.code);
       if (record.expires_at >= now) {
         redeemed = record;
       }
@@ -1809,10 +2000,10 @@ app.post('/api/auth/pair-exchange', (req, res) => {
     db.exec('COMMIT');
   } catch (err) {
     try { db.exec('ROLLBACK'); } catch {}
-    return res.status(500).json({ error: err.message || 'Pair exchange failed.' });
+    return res.status(500).json({ error: err.message || 'Sign-in code exchange failed.' });
   }
   if (!redeemed) {
-    return res.status(401).json({ error: 'Pairing code expired or invalid.' });
+    return res.status(401).json({ error: 'Sign-in code expired or invalid.' });
   }
   const user = stmts.getUserById.get(redeemed.user_id);
   if (!user) {
@@ -1821,14 +2012,92 @@ app.post('/api/auth/pair-exchange', (req, res) => {
   const token = signSessionToken(user);
   res.json({
     token,
-    user: {
-      id: user.id,
-      username: user.username,
-      displayName: user.display_name,
-      role: user.role
-    }
+    user: serializeUser(user)
   });
-});
+}
+app.post('/api/auth/pair-exchange', handlePairExchange);
+app.post('/api/v1/auth/pair-exchange', handlePairExchange);
+
+// PKCE browser-to-app challenge flow (create/sign in in browser -> approve -> deep link or short code back to Android)
+async function handleAppChallengeApprove(req, res) {
+  const codeChallenge = String(req.body?.codeChallenge || req.body?.code_challenge || '').trim();
+  const state = String(req.body?.state || '').trim();
+  if (!codeChallenge || !/^[A-Za-z0-9_-]{32,128}$/.test(codeChallenge)) {
+    return res.status(400).json({ error: 'Invalid authentication challenge.' });
+  }
+  if (!state || state.length > 128) {
+    return res.status(400).json({ error: 'Invalid authentication state.' });
+  }
+  db.prepare('DELETE FROM auth_challenges WHERE expires_at < ?').run(Date.now());
+  const code = crypto.randomBytes(24).toString('base64url');
+  const displayCode = generateShortDisplayCode();
+  const expiresAt = Date.now() + 5 * 60 * 1000;
+  db.prepare(
+    'INSERT INTO auth_challenges (code, user_id, code_challenge, state, display_code, expires_at) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(code, req.user.id, codeChallenge, state, normalizeDisplayCode(displayCode), expiresAt);
+
+  const deepLink = `pocketdrive://auth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`;
+  const qrPayload = JSON.stringify({
+    type: 'pocketdrive_pair',
+    url: getBaseUrl(req),
+    pairCode: code,
+    displayCode
+  });
+  // Also allow QR scanning the one-time code directly via pair_codes mirror
+  db.prepare('INSERT INTO pair_codes (code, user_id, expires_at, display_code) VALUES (?, ?, ?, ?)')
+    .run(code, req.user.id, expiresAt, normalizeDisplayCode(displayCode));
+  const qrDataUrl = await QRCode.toDataURL(qrPayload, { margin: 2, width: 240 });
+
+  res.status(201).json({
+    code,
+    displayCode,
+    state,
+    expiresAt,
+    deepLink,
+    qrDataUrl
+  });
+}
+app.post('/api/auth/app-challenge/approve', requireAuth, handleAppChallengeApprove);
+app.post('/api/v1/auth/app-challenge/approve', requireAuth, handleAppChallengeApprove);
+
+function handleAppChallengeExchange(req, res) {
+  const code = String(req.body?.code || '').trim();
+  const codeVerifier = String(req.body?.codeVerifier || req.body?.code_verifier || '').trim();
+  if (!code || !codeVerifier) {
+    return res.status(400).json({ error: 'Authorization code and verifier are required.' });
+  }
+  const now = Date.now();
+  let redeemed = null;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const record = db.prepare('SELECT * FROM auth_challenges WHERE code = ?').get(code);
+    if (record) {
+      db.prepare('DELETE FROM auth_challenges WHERE code = ?').run(record.code);
+      db.prepare('DELETE FROM pair_codes WHERE code = ?').run(record.code);
+      if (record.expires_at >= now && verifyPkceS256(codeVerifier, record.code_challenge)) {
+        redeemed = record;
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    return res.status(500).json({ error: err.message || 'Challenge exchange failed.' });
+  }
+  if (!redeemed) {
+    return res.status(401).json({ error: 'Authorization expired or verification failed.' });
+  }
+  const user = stmts.getUserById.get(redeemed.user_id);
+  if (!user) {
+    return res.status(404).json({ error: 'User not found.' });
+  }
+  const token = signSessionToken(user);
+  res.json({
+    token,
+    user: serializeUser(user)
+  });
+}
+app.post('/api/auth/app-challenge/exchange', handleAppChallengeExchange);
+app.post('/api/v1/auth/app-challenge/exchange', handleAppChallengeExchange);
 
 app.get('/api/quota', requireAuth, (req, res) => {
   res.json(getQuotaForUser(req.user.id));
@@ -3239,21 +3508,42 @@ app.get('/', (_req, res) => {
 </head>
 <body>
   <div id="authSection" class="auth-shell">
-    <h1>PocketDrive Server</h1>
-    <p>Sign in or claim your admin account to view your Recharts storage breakdown and generate a QR quick-connect code for Android.</p>
-    <label>Username</label>
-    <input id="username" placeholder="alex" autocomplete="username" />
+    <h1>PocketDrive</h1>
+    <p id="authSubtitle">Sign in or create your account in the browser. New accounts are always created here on PocketDrive Web.</p>
+    <div id="appAuthBanner" class="hidden" style="margin-top:12px;padding:10px 12px;border-radius:12px;background:var(--primary-soft);color:var(--primary);font-size:13px;font-weight:600;">
+      Sign in or create an account to link your PocketDrive Android app.
+    </div>
+    <label>Email or username</label>
+    <input id="username" placeholder="alex or alex@example.com" autocomplete="username" />
     <label>Password</label>
-    <input id="password" type="password" placeholder="At least 6 characters" autocomplete="current-password" />
+    <input id="password" type="password" placeholder="At least 8 characters" autocomplete="current-password" />
     <div id="passcodeWrap" class="hidden">
       <label>Admin Setup Passcode (from server env)</label>
       <input id="adminPasscode" type="password" placeholder="ADMIN_PASSCODE" />
     </div>
     <div class="auth-actions">
       <button id="loginBtn">Sign In</button>
-      <button id="registerBtn" class="secondary">Create / Claim Account</button>
+      <button id="registerBtn" class="secondary">Create Account</button>
     </div>
     <div id="authMsg" class="msg"></div>
+  </div>
+
+  <div id="appApproveSection" class="auth-shell hidden">
+    <h1>Link PocketDrive App</h1>
+    <p id="approveSubtitle">You are signed in. Tap below to authorize your Android app or enter this one-time code.</p>
+    <div class="qr-box">
+      <div style="font-size:11px;font-weight:700;color:var(--muted);letter-spacing:0.06em;text-transform:uppercase;">One-time sign-in code</div>
+      <div id="approveCode" class="mono" style="font-size:26px;font-weight:800;letter-spacing:0.12em;margin:8px 0 12px;color:var(--primary);">&mdash;</div>
+      <img id="approveQrImg" alt="App Sign-In QR Code" width="190" height="190" />
+      <div style="margin-top:14px;display:flex;flex-wrap:wrap;gap:8px;justify-content:center;">
+        <a id="openAppBtn" href="#" style="text-decoration:none;"><button type="button">Open PocketDrive App</button></a>
+        <button id="copyCodeBtn" class="secondary" type="button">Copy Code</button>
+      </div>
+      <div style="margin-top:10px;">
+        <button id="continueToWebBtn" class="secondary" type="button">Open Web Dashboard</button>
+      </div>
+    </div>
+    <div id="approveMsg" class="msg"></div>
   </div>
 
   <div id="dashboardSection" class="dash-shell hidden">
@@ -3558,15 +3848,77 @@ app.get('/', (_req, res) => {
       }
     }
 
+    const urlParams = new URLSearchParams(window.location.search);
+    const challengeParam = urlParams.get('code_challenge') || '';
+    const stateParam = urlParams.get('state') || '';
+    const hasAppChallenge = Boolean(challengeParam && stateParam);
+    if (hasAppChallenge) {
+      const banner = document.getElementById('appAuthBanner');
+      if (banner) banner.classList.remove('hidden');
+    }
+
+    async function showAppApproval() {
+      const approveSection = document.getElementById('appApproveSection');
+      const approveMsg = document.getElementById('approveMsg');
+      authSection.classList.add('hidden');
+      dashboardSection.classList.add('hidden');
+      approveSection.classList.remove('hidden');
+      try {
+        const res = await fetch('/api/v1/auth/app-challenge/approve', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + sessionToken,
+            'X-PocketDrive-Client': 'web'
+          },
+          body: JSON.stringify({ codeChallenge: challengeParam, state: stateParam })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Could not authorize app');
+        document.getElementById('approveCode').textContent = data.displayCode;
+        document.getElementById('approveQrImg').src = data.qrDataUrl;
+        const openBtn = document.getElementById('openAppBtn');
+        openBtn.href = data.deepLink;
+        document.getElementById('copyCodeBtn').onclick = () => {
+          if (navigator.clipboard) navigator.clipboard.writeText(data.displayCode).catch(() => {});
+          approveMsg.style.color = '#137333';
+          approveMsg.textContent = 'Copied ' + data.displayCode;
+        };
+      } catch (err) {
+        approveMsg.textContent = err && err.message ? err.message : 'Authorization failed';
+      }
+    }
+
+    const continueToWebBtn = document.getElementById('continueToWebBtn');
+    if (continueToWebBtn) {
+      continueToWebBtn.onclick = async () => {
+        document.getElementById('appApproveSection').classList.add('hidden');
+        dashboardSection.classList.remove('hidden');
+        connectGrpcLiveStream();
+        await Promise.all([loadQr(), loadStorageBreakdown()]);
+      };
+    }
+
     async function authenticate(endpoint) {
       authMsg.textContent = '';
-      const username = document.getElementById('username').value.trim();
+      const identifier = document.getElementById('username').value.trim();
       const password = document.getElementById('password').value;
       const adminPasscode = document.getElementById('adminPasscode').value;
+      const payload = endpoint.endsWith('/register')
+        ? {
+            username: identifier.includes('@') ? '' : identifier,
+            email: identifier.includes('@') ? identifier : '',
+            password,
+            adminPasscode
+          }
+        : { identifier, username: identifier, password };
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password, adminPasscode })
+        headers: {
+          'Content-Type': 'application/json',
+          'X-PocketDrive-Client': 'web'
+        },
+        body: JSON.stringify(payload)
       });
       const data = await res.json();
       if (!res.ok) {
@@ -3574,7 +3926,11 @@ app.get('/', (_req, res) => {
         return;
       }
       sessionToken = data.token;
-      document.getElementById('welcomeText').textContent = 'Signed in as ' + data.user.username;
+      document.getElementById('welcomeText').textContent = 'Signed in as ' + (data.user.displayName || data.user.username);
+      if (hasAppChallenge) {
+        await showAppApproval();
+        return;
+      }
       authSection.classList.add('hidden');
       dashboardSection.classList.remove('hidden');
       connectGrpcLiveStream();
@@ -3583,7 +3939,7 @@ app.get('/', (_req, res) => {
 
     async function loadQr() {
       if (!sessionToken) return;
-      const res = await fetch('/api/auth/pair-token', {
+      const res = await fetch('/api/v1/auth/pair-token', {
         method: 'POST',
         headers: { 'Authorization': 'Bearer ' + sessionToken }
       });
@@ -3592,8 +3948,8 @@ app.get('/', (_req, res) => {
       document.getElementById('qrImg').src = data.qrDataUrl;
     }
 
-    document.getElementById('loginBtn').onclick = () => authenticate('/api/auth/login');
-    document.getElementById('registerBtn').onclick = () => authenticate('/api/auth/register');
+    document.getElementById('loginBtn').onclick = () => authenticate('/api/v1/auth/login');
+    document.getElementById('registerBtn').onclick = () => authenticate('/api/v1/auth/register');
     document.getElementById('refreshQrBtn').onclick = loadQr;
     document.getElementById('refreshAllBtn').onclick = () => Promise.all([loadQr(), loadStorageBreakdown(), fetchGrpcStatus()]);
     const grpcHeaderBadge = document.getElementById('grpcHeaderBadge');
@@ -3601,15 +3957,24 @@ app.get('/', (_req, res) => {
     const grpcPingBtn = document.getElementById('grpcPingBtn');
     if (grpcPingBtn) grpcPingBtn.onclick = sendGrpcBinaryPing;
     document.getElementById('logoutBtn').onclick = () => {
+      const tok = sessionToken;
+      if (tok) {
+        fetch('/api/v1/auth/logout', { method: 'POST', headers: { 'Authorization': 'Bearer ' + tok } }).catch(() => {});
+      }
       if (grpcEventSource) { try { grpcEventSource.close(); } catch {} grpcEventSource = null; }
       if (grpcPollTimer) { clearInterval(grpcPollTimer); grpcPollTimer = null; }
       sessionToken = null;
       dashboardSection.classList.add('hidden');
+      document.getElementById('appApproveSection').classList.add('hidden');
       authSection.classList.remove('hidden');
     };
   </script>
 </body>
 </html>`);
+});
+
+app.get('/auth/app', (_req, res) => {
+  res.redirect(302, '/' + (_req.originalUrl.includes('?') ? _req.originalUrl.slice(_req.originalUrl.indexOf('?')) : '?mode=register'));
 });
 
 // Consistent JSON error handling for malformed JSON payloads / upload size limits

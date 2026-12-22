@@ -41,15 +41,21 @@ import com.lateinlabs.pocketdrive.data.network.NetworkQualityManager
 import com.lateinlabs.pocketdrive.data.network.NetworkStatusSnapshot
 import com.lateinlabs.pocketdrive.data.notifications.DriveNotificationHelper
 import com.lateinlabs.pocketdrive.data.security.DriveSecurityHelper
+import com.lateinlabs.pocketdrive.data.remote.AppChallengeExchangeRequest
 import com.lateinlabs.pocketdrive.data.remote.AuthRequest
+import com.lateinlabs.pocketdrive.data.remote.BackendConfig
 import com.lateinlabs.pocketdrive.data.remote.BatchFileRequest
 import com.lateinlabs.pocketdrive.data.remote.CreateShareRequest
 import com.lateinlabs.pocketdrive.data.remote.DriveApiClientFactory
 import com.lateinlabs.pocketdrive.data.remote.PairExchangeRequest
+import com.lateinlabs.pocketdrive.data.remote.PendingBrowserAuth
 import com.lateinlabs.pocketdrive.data.remote.PublicShareInfoResponse
 import com.lateinlabs.pocketdrive.data.remote.PublicShareItemDto
 import com.lateinlabs.pocketdrive.data.remote.QrPairPayload
 import com.lateinlabs.pocketdrive.data.remote.UpdateProfileRequest
+import android.util.Base64
+import java.security.MessageDigest
+import java.security.SecureRandom
 import com.lateinlabs.pocketdrive.data.sync.AutoBackupWorker
 import com.lateinlabs.pocketdrive.data.sync.DriveSyncScheduler
 import com.lateinlabs.pocketdrive.data.sync.OfflineCacheWorker
@@ -1706,7 +1712,7 @@ class DriveRepository(private val context: Context) {
             val config = prefs.getConfig()
             assertWritable(config)
             if (config.activeMode != StorageMode.SELF_HOSTED || config.authToken.isBlank()) {
-                error("Connect a Self-Hosted Server to create public web share links.")
+                error("Sign in to PocketDrive to create public web share links.")
             }
             val api = DriveApiClientFactory.create(config.serverUrl, config.authToken, context)
             val cleanPassword = password?.trim()?.takeIf { it.isNotEmpty() }
@@ -2047,92 +2053,163 @@ class DriveRepository(private val context: Context) {
         }
     }
 
+    fun createBrowserAuthSession(rawUrl: String = BackendConfig.baseUrl): PendingBrowserAuth {
+        val random = SecureRandom()
+        val verifierBytes = ByteArray(32).also { random.nextBytes(it) }
+        val stateBytes = ByteArray(16).also { random.nextBytes(it) }
+        val codeVerifier = Base64.encodeToString(
+            verifierBytes,
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+        )
+        val state = Base64.encodeToString(
+            stateBytes,
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+        )
+        val challengeBytes = MessageDigest.getInstance("SHA-256")
+            .digest(codeVerifier.toByteArray(Charsets.US_ASCII))
+        val codeChallenge = Base64.encodeToString(
+            challengeBytes,
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+        )
+        val normalized = DriveApiClientFactory.normalizeBaseUrl(rawUrl).trimEnd('/')
+        val authUrl = Uri.parse("$normalized/auth/app").buildUpon()
+            .appendQueryParameter("code_challenge", codeChallenge)
+            .appendQueryParameter("code_challenge_method", "S256")
+            .appendQueryParameter("state", state)
+            .appendQueryParameter("mode", "register")
+            .build()
+            .toString()
+        return PendingBrowserAuth(
+            state = state,
+            codeVerifier = codeVerifier,
+            codeChallenge = codeChallenge,
+            authUrl = authUrl
+        )
+    }
+
     suspend fun connectWithCredentials(
-        rawUrl: String,
+        rawUrl: String = BackendConfig.baseUrl,
         username: String,
-        password: String,
-        isRegister: Boolean,
-        adminPasscode: String?
+        password: String
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val previousConfig = prefs.getConfig()
             val normalizedUrl = DriveApiClientFactory.normalizeBaseUrl(rawUrl).trimEnd('/')
             val api = DriveApiClientFactory.create(normalizedUrl, context = context)
             val health = api.health()
-            if (!health.ok) error("Server health check failed")
+            if (!health.ok) error("PocketDrive is temporarily unavailable")
 
             val identifier = username.trim()
+            require(identifier.isNotEmpty()) { "Enter your email or username" }
+            require(password.isNotEmpty()) { "Enter your password" }
             val isEmail = identifier.contains("@")
             val request = AuthRequest(
                 password = password,
                 username = identifier.takeIf { !isEmail },
-                email = identifier.takeIf { isEmail },
-                displayName = identifier.substringBefore("@").ifBlank { identifier },
-                adminPasscode = adminPasscode?.takeIf { it.isNotBlank() }
+                email = identifier.takeIf { isEmail }
             )
-            val auth = if (isRegister) api.register(request) else api.login(request)
+            val auth = api.login(request)
 
-            val shouldPreserveLocal = previousConfig.activeMode == StorageMode.LOCAL_VAULT &&
-                previousConfig.savedAccounts.isEmpty()
-            val isSameAccount = previousConfig.activeMode == StorageMode.SELF_HOSTED &&
-                previousConfig.serverUrl == normalizedUrl &&
-                previousConfig.username.equals(auth.user.resolvedUsername, ignoreCase = true)
+            persistAuthenticatedSession(previousConfig, normalizedUrl, auth)
+            Unit
+        }
+    }
 
-            if (!shouldPreserveLocal && !isSameAccount) {
-                clearWorkspaceForAccountSwitch()
+    suspend fun completeBrowserAuth(
+        code: String,
+        state: String,
+        expected: PendingBrowserAuth?,
+        rawUrl: String = BackendConfig.baseUrl
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(expected != null) { "Browser sign-in session expired. Please try again." }
+            require(System.currentTimeMillis() - expected.createdAtMs <= 10 * 60 * 1000L) {
+                "Browser sign-in session expired. Please try again."
             }
+            require(state.isNotBlank() && state == expected.state) {
+                "Sign-in verification failed. Please try again."
+            }
+            require(code.isNotBlank()) { "Missing sign-in code." }
 
-            prefs.saveServerSession(
-                serverUrl = normalizedUrl,
-                username = auth.user.resolvedUsername,
-                displayName = auth.user.resolvedDisplayName,
-                authToken = auth.token,
-                role = auth.user.role
+            val previousConfig = prefs.getConfig()
+            val normalizedUrl = DriveApiClientFactory.normalizeBaseUrl(rawUrl).trimEnd('/')
+            val api = DriveApiClientFactory.create(normalizedUrl, context = context)
+            val auth = api.exchangeAppChallenge(
+                AppChallengeExchangeRequest(
+                    code = code.trim(),
+                    codeVerifier = expected.codeVerifier,
+                    state = state.trim()
+                )
             )
-            if (shouldPreserveLocal) {
-                queueExistingLocalFilesForUpload()
-            }
-            DriveSyncScheduler.enqueueSync(context, requireNetwork = false)
+            persistAuthenticatedSession(previousConfig, normalizedUrl, auth)
+            Unit
+        }
+    }
+
+    suspend fun signInWithCode(
+        code: String,
+        rawUrl: String = BackendConfig.baseUrl
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleaned = code.trim()
+            require(cleaned.length >= 6) { "Enter the one-time sign-in code from PocketDrive Web" }
+            val previousConfig = prefs.getConfig()
+            val normalizedUrl = DriveApiClientFactory.normalizeBaseUrl(rawUrl).trimEnd('/')
+            val api = DriveApiClientFactory.create(normalizedUrl, context = context)
+            val auth = api.exchangePairCode(PairExchangeRequest(cleaned))
+            persistAuthenticatedSession(previousConfig, normalizedUrl, auth)
             Unit
         }
     }
 
     suspend fun connectWithQrPayload(rawQrText: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
+            val trimmed = rawQrText.trim()
             val previousConfig = prefs.getConfig()
             val adapter = DriveApiClientFactory.moshi.adapter(QrPairPayload::class.java)
-            val parsed = adapter.fromJson(rawQrText.trim())
-                ?: error("Unrecognized QR payload")
-            if (parsed.type != "pocketdrive_pair" || parsed.url.isBlank() || parsed.pairCode.isBlank()) {
-                error("QR code is not a PocketDrive pairing code")
+            val parsed = runCatching { adapter.fromJson(trimmed) }.getOrNull()
+            val targetUrl: String
+            val pairCode: String
+            if (parsed != null && parsed.type == "pocketdrive_pair" && parsed.pairCode.isNotBlank()) {
+                targetUrl = parsed.url.ifBlank { BackendConfig.baseUrl }
+                pairCode = parsed.pairCode
+            } else {
+                error("QR code is not a PocketDrive sign-in code")
             }
-            val normalizedUrl = DriveApiClientFactory.normalizeBaseUrl(parsed.url).trimEnd('/')
+            val normalizedUrl = DriveApiClientFactory.normalizeBaseUrl(targetUrl).trimEnd('/')
             val api = DriveApiClientFactory.create(normalizedUrl, context = context)
-            val auth = api.exchangePairCode(PairExchangeRequest(parsed.pairCode))
-
-            val shouldPreserveLocal = previousConfig.activeMode == StorageMode.LOCAL_VAULT &&
-                previousConfig.savedAccounts.isEmpty()
-            val isSameAccount = previousConfig.activeMode == StorageMode.SELF_HOSTED &&
-                previousConfig.serverUrl == normalizedUrl &&
-                previousConfig.username.equals(auth.user.resolvedUsername, ignoreCase = true)
-
-            if (!shouldPreserveLocal && !isSameAccount) {
-                clearWorkspaceForAccountSwitch()
-            }
-
-            prefs.saveServerSession(
-                serverUrl = normalizedUrl,
-                username = auth.user.resolvedUsername,
-                displayName = auth.user.resolvedDisplayName,
-                authToken = auth.token,
-                role = auth.user.role
-            )
-            if (shouldPreserveLocal) {
-                queueExistingLocalFilesForUpload()
-            }
-            DriveSyncScheduler.enqueueSync(context, requireNetwork = false)
+            val auth = api.exchangePairCode(PairExchangeRequest(pairCode))
+            persistAuthenticatedSession(previousConfig, normalizedUrl, auth)
             Unit
         }
+    }
+
+    private suspend fun persistAuthenticatedSession(
+        previousConfig: ServerConfig,
+        normalizedUrl: String,
+        auth: com.lateinlabs.pocketdrive.data.remote.AuthResponse
+    ) {
+        val shouldPreserveLocal = previousConfig.activeMode == StorageMode.LOCAL_VAULT &&
+            previousConfig.savedAccounts.isEmpty()
+        val isSameAccount = previousConfig.activeMode == StorageMode.SELF_HOSTED &&
+            previousConfig.serverUrl == normalizedUrl &&
+            previousConfig.username.equals(auth.user.resolvedUsername, ignoreCase = true)
+
+        if (!shouldPreserveLocal && !isSameAccount) {
+            clearWorkspaceForAccountSwitch()
+        }
+
+        prefs.saveServerSession(
+            serverUrl = normalizedUrl,
+            username = auth.user.resolvedUsername,
+            displayName = auth.user.resolvedDisplayName,
+            authToken = auth.token,
+            role = auth.user.role
+        )
+        if (shouldPreserveLocal) {
+            queueExistingLocalFilesForUpload()
+        }
+        DriveSyncScheduler.enqueueSync(context, requireNetwork = false)
     }
 
     suspend fun switchSavedAccount(account: SavedAccount): Result<Unit> = withContext(Dispatchers.IO) {
@@ -2246,6 +2323,12 @@ class DriveRepository(private val context: Context) {
     }
 
     suspend fun disconnectServer() = withContext(Dispatchers.IO) {
+        val currentConfig = prefs.getConfig()
+        if (currentConfig.activeMode == StorageMode.SELF_HOSTED && currentConfig.authToken.isNotBlank() && currentConfig.serverUrl.isNotBlank()) {
+            runCatching {
+                DriveApiClientFactory.create(currentConfig.serverUrl, currentConfig.authToken, context).logout()
+            }
+        }
         db.withTransaction {
             dao.clearAllSyncOps()
             val allItems = dao.getAllFilesSnapshot()

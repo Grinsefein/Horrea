@@ -193,8 +193,8 @@ class DriveRepositoryAndSyncTest {
             requestsLog += "$method $path"
 
             when {
-                path == "/api/health" -> ex.sendJson(200, """{"ok":true,"version":"1.1.0"}""")
-                path == "/api/auth/login" -> ex.sendJson(
+                path == "/api/v1/health" -> ex.sendJson(200, """{"ok":true,"version":"1.1.0"}""")
+                path == "/api/v1/auth/login" -> ex.sendJson(
                     200,
                     """{"token":"jwt-test-token","user":{"id":"u1","username":"alex","displayName":"Alex","role":"admin"}}"""
                 )
@@ -280,7 +280,7 @@ class DriveRepositoryAndSyncTest {
         server = http
 
         val baseUrl = "http://127.0.0.1:${http.address.port}"
-        val connectRes = repo.connectWithCredentials(baseUrl, "alex", "secret123", isRegister = false, adminPasscode = null)
+        val connectRes = repo.connectWithCredentials(baseUrl, "alex", "secret123")
         assertTrue(connectRes.isSuccess)
         assertEquals(StorageMode.SELF_HOSTED, repo.prefs.getConfig().activeMode)
 

@@ -14,7 +14,9 @@ data class HealthResponse(
 @JsonClass(generateAdapter = true)
 data class AuthStatusResponse(
     val needsAdminSetup: Boolean = false,
-    val passcodeConfigured: Boolean = false
+    val passcodeConfigured: Boolean = false,
+    val registrationMode: String = "browser_only",
+    val browserAuthUrl: String? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -54,6 +56,23 @@ data class AuthResponse(
 @JsonClass(generateAdapter = true)
 data class PairExchangeRequest(
     val pairCode: String
+)
+
+@JsonClass(generateAdapter = true)
+data class AppChallengeExchangeRequest(
+    val code: String,
+    val codeVerifier: String,
+    val state: String
+)
+
+@JsonClass(generateAdapter = true)
+data class MeResponse(
+    val user: UserDto
+)
+
+@JsonClass(generateAdapter = true)
+data class LogoutResponse(
+    val ok: Boolean = true
 )
 
 @JsonClass(generateAdapter = true)

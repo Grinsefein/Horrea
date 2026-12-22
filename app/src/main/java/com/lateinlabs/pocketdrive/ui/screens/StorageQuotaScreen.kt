@@ -57,6 +57,7 @@ import com.lateinlabs.pocketdrive.ui.components.formatBytes
 import com.lateinlabs.pocketdrive.ui.theme.DriveMotion
 import com.lateinlabs.pocketdrive.ui.theme.JetBrainsMonoFamily
 import com.lateinlabs.pocketdrive.ui.theme.LocalDriveColors
+import com.lateinlabs.pocketdrive.ui.theme.m3StaggeredEntrance
 import java.util.Locale
 
 enum class StorageCategoryKind(val label: String) {
@@ -160,7 +161,9 @@ fun StorageQuotaScreen(
         Card(
             shape = RoundedCornerShape(24.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-            modifier = Modifier.testTag("storage_summary_card")
+            modifier = Modifier
+                .m3StaggeredEntrance(0)
+                .testTag("storage_summary_card")
         ) {
             Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(
@@ -209,7 +212,8 @@ fun StorageQuotaScreen(
 
         Card(
             shape = RoundedCornerShape(24.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            modifier = Modifier.m3StaggeredEntrance(1)
         ) {
             Column(
                 modifier = Modifier.padding(18.dp),
@@ -262,7 +266,8 @@ fun StorageQuotaScreen(
         if (breakdown.largestFiles.isNotEmpty()) {
             Card(
                 shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.m3StaggeredEntrance(2)
             ) {
                 Column(
                     modifier = Modifier.padding(18.dp),

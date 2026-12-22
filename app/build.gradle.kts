@@ -20,6 +20,11 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    val backendUrl = (project.findProperty("POCKETDRIVE_BACKEND_URL") as? String)
+      ?.takeIf { it.isNotBlank() }
+      ?: System.getenv("POCKETDRIVE_BACKEND_URL")?.takeIf { it.isNotBlank() }
+      ?: "https://ais-pre-hu6m4ltoptjlutntdfsiyc-363377117285.europe-west2.run.app"
+    buildConfigField("String", "POCKETDRIVE_BACKEND_URL", "\"$backendUrl\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,

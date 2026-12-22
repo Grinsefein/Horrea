@@ -34,6 +34,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.lateinlabs.pocketdrive.data.local.SharedDriveEntity
 import com.lateinlabs.pocketdrive.ui.components.formatRelativeDate
+import com.lateinlabs.pocketdrive.ui.theme.DriveMotion
+import com.lateinlabs.pocketdrive.ui.theme.m3PopEntrance
+import com.lateinlabs.pocketdrive.ui.theme.m3StaggeredEntrance
 
 @Composable
 fun SharedDrivesScreen(
@@ -86,7 +89,9 @@ fun SharedDrivesScreen(
         if (drives.isEmpty()) {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .m3PopEntrance()
             ) {
                 Column(
                     modifier = Modifier
@@ -124,6 +129,11 @@ fun SharedDrivesScreen(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .animateItem(
+                                fadeInSpec = DriveMotion.expressiveEffectsFast(),
+                                placementSpec = DriveMotion.expressiveIntOffset(),
+                                fadeOutSpec = DriveMotion.expressiveEffectsFast()
+                            )
                             .clickable { onOpenDrive(drive) }
                             .testTag("shared_drive_card_${drive.id}")
                     ) {

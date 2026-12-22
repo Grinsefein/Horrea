@@ -67,7 +67,7 @@ enum class DrawerDestination(val label: String) {
     SPAM("Spam"),
     TRASH("Trash"),
     SYNC_QUEUE("Sync Queue"),
-    SERVER_HUB("Self-Host Server"),
+    SERVER_HUB("Account & Sign In"),
     STORAGE("Storage"),
     SETTINGS("Settings"),
     GUEST_SHARE("Guest Share Viewer")

@@ -94,40 +94,59 @@ class DriveApiServiceTest {
     }
 
     @Test
-    fun authEndpoints_registerLoginAndPairExchange() = runBlocking {
+    fun authEndpoints_statusLoginPairExchangePkceMeAndLogout() = runBlocking {
         val recordedBodies = mutableMapOf<String, Map<String, Any?>>()
+        val recordedClients = mutableMapOf<String, String?>()
         val baseUrl = startMockServer { ex ->
             val raw = ex.requestBody.use { it.readBytes() }.toString(Charsets.UTF_8)
             if (raw.isNotBlank()) recordedBodies[ex.requestURI.path] = parseJsonMap(raw)
+            recordedClients[ex.requestURI.path] = ex.requestHeaders.getFirst("X-PocketDrive-Client")
 
             when (ex.requestURI.path) {
-                "/api/auth/status" -> ex.sendJson(200, """{"needsAdminSetup":true,"passcodeConfigured":true}""")
-                "/api/auth/register",
-                "/api/auth/login",
-                "/api/auth/pair-exchange" -> ex.sendJson(
+                "/api/v1/auth/status" -> ex.sendJson(
                     200,
-                    """{"token":"tok-abc","user":{"id":"u1","username":"alex","displayName":"Alex","role":"admin"}}"""
+                    """{"needsAdminSetup":false,"passcodeConfigured":false,"registrationMode":"browser_only","browserAuthUrl":"https://drive.example.com/auth/app"}"""
                 )
+                "/api/v1/auth/login",
+                "/api/v1/auth/pair-exchange",
+                "/api/v1/auth/app-challenge/exchange" -> ex.sendJson(
+                    200,
+                    """{"token":"tok-abc","user":{"id":"u1","username":"alex","displayName":"Alex","role":"user"}}"""
+                )
+                "/api/v1/auth/me" -> ex.sendJson(
+                    200,
+                    """{"user":{"id":"u1","username":"alex","displayName":"Alex","role":"user"}}"""
+                )
+                "/api/v1/auth/logout" -> ex.sendJson(200, """{"ok":true}""")
                 else -> ex.sendJson(404, """{"error":"unknown"}""")
             }
         }
 
         val api = DriveApiClientFactory.create(baseUrl)
         val status = api.authStatus()
-        assertTrue(status.needsAdminSetup)
-        assertTrue(status.passcodeConfigured)
+        assertEquals("browser_only", status.registrationMode)
+        assertEquals("android", recordedClients["/api/v1/auth/status"])
 
-        val reg = api.register(AuthRequest("alex", "pw123456", "Alex", "pass99"))
-        assertEquals("tok-abc", reg.token)
-        assertEquals("admin", reg.user.role)
-        assertEquals("pass99", recordedBodies["/api/auth/register"]?.get("adminPasscode"))
-
-        val login = api.login(AuthRequest("alex", "pw123456"))
+        val login = api.login(AuthRequest(password = "pw123456", username = "alex"))
         assertEquals("alex", login.user.username)
+        assertEquals("android", recordedClients["/api/v1/auth/login"])
 
         val paired = api.exchangePairCode(PairExchangeRequest("PAIR-777"))
         assertEquals("tok-abc", paired.token)
-        assertEquals("PAIR-777", recordedBodies["/api/auth/pair-exchange"]?.get("pairCode"))
+        assertEquals("PAIR-777", recordedBodies["/api/v1/auth/pair-exchange"]?.get("pairCode"))
+
+        val pkce = api.exchangeAppChallenge(
+            com.lateinlabs.pocketdrive.data.remote.AppChallengeExchangeRequest(
+                code = "code-123",
+                codeVerifier = "verifier-xyz",
+                state = "state-1"
+            )
+        )
+        assertEquals("tok-abc", pkce.token)
+        assertEquals("verifier-xyz", recordedBodies["/api/v1/auth/app-challenge/exchange"]?.get("codeVerifier"))
+
+        assertEquals("alex", api.me().user.username)
+        assertTrue(api.logout().ok)
     }
 
     @Test

@@ -502,7 +502,7 @@ fun ManageAccountDialog(
                     ) {
                         Icon(Icons.Filled.Dns, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Server Connection & Bundle")
+                        Text("Account & Sign In")
                     }
                     TextButton(
                         onClick = {
@@ -522,7 +522,7 @@ fun ManageAccountDialog(
                     }
                 } else {
                     Text(
-                        text = "You are currently using the on-device Local Vault. Connect a self-hosted server to sync files and collaborate across accounts.",
+                        text = "You are currently using the on-device Local Vault. Sign in to PocketDrive to sync files and share links across devices.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -536,7 +536,7 @@ fun ManageAccountDialog(
                     ) {
                         Icon(Icons.Filled.Dns, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Set Up Self-Hosted Server")
+                        Text("Sign In to PocketDrive")
                     }
                 }
             }

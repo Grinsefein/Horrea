@@ -117,6 +117,7 @@ import com.lateinlabs.pocketdrive.ui.theme.DriveMotion
 import com.lateinlabs.pocketdrive.ui.theme.LocalAppStrings
 import com.lateinlabs.pocketdrive.ui.theme.ThemeColorPreset
 import com.lateinlabs.pocketdrive.ui.theme.ThemeMode
+import com.lateinlabs.pocketdrive.ui.theme.m3StaggeredEntrance
 import com.lateinlabs.pocketdrive.ui.theme.rememberDriveHapticFeedback
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -135,8 +136,7 @@ fun SettingsScreen(
     onOpenStorage: () -> Unit,
     onOpenSyncQueue: () -> Unit,
     onSyncNow: () -> Unit = {},
-    onDownloadServerToDownloads: () -> Unit,
-    onShareServerZip: () -> Unit,
+    onOpenWebDrive: () -> Unit = {},
     onThemeChange: (ThemeMode) -> Unit,
     onColorPresetChange: (ThemeColorPreset) -> Unit = {},
     onHapticsChange: (Boolean) -> Unit = {},
@@ -158,11 +158,7 @@ fun SettingsScreen(
     onRequestNotificationPermission: () -> Unit = {},
     evictableCacheBytes: Long = 0L,
     onLruCacheLimitChange: (Long) -> Unit = {},
-    onTrimCacheNow: () -> Unit = {},
-    onFilesOriginUrlChange: (String) -> Unit = {},
-    onSignedUrlsChange: (Boolean) -> Unit = {},
-    onMimeSniffingStrictChange: (Boolean) -> Unit = {},
-    onOpenRustSpec: () -> Unit = {}
+    onTrimCacheNow: () -> Unit = {}
 ) {
     BackHandler { onBack() }
 
@@ -224,7 +220,10 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
         // Section 1: Account
-        SettingsSectionGroup(title = strings.settingsAccountSection) {
+        SettingsSectionGroup(
+            title = strings.settingsAccountSection,
+            modifier = Modifier.m3StaggeredEntrance(0)
+        ) {
             ListItem(
                 headlineContent = {
                     Text(
@@ -277,8 +276,8 @@ fun SettingsScreen(
                 supportingContent = {
                     val count = cfg.savedAccounts.size
                     Text(
-                        if (count > 0) "$count server account${if (count == 1) "" else "s"} · Switch or remove"
-                        else "Add a server account or switch modes"
+                        if (count > 0) "$count account${if (count == 1) "" else "s"} · Switch or remove"
+                        else "Sign in or switch between cloud and Local Vault"
                     )
                 },
                 leadingContent = { Icon(Icons.Filled.ManageAccounts, contentDescription = null) },
@@ -316,7 +315,10 @@ fun SettingsScreen(
         }
 
         // Section 2: Sync, Backup & Access
-        SettingsSectionGroup(title = strings.settingsSyncBackupSection) {
+        SettingsSectionGroup(
+            title = strings.settingsSyncBackupSection,
+            modifier = Modifier.m3StaggeredEntrance(1)
+        ) {
             ListItem(
                 headlineContent = { Text(strings.syncStatus) },
                 supportingContent = { Text(syncSummary) },
@@ -652,7 +654,10 @@ fun SettingsScreen(
         }
 
         // Section 3: Personalization & Quality
-        SettingsSectionGroup(title = strings.settingsPersonalizationSection) {
+        SettingsSectionGroup(
+            title = strings.settingsPersonalizationSection,
+            modifier = Modifier.m3StaggeredEntrance(2)
+        ) {
             ListItem(
                 headlineContent = { Text(strings.appLanguage) },
                 supportingContent = { Text(cfg.appLanguage.nativeLabel) },
@@ -764,7 +769,10 @@ fun SettingsScreen(
         }
 
         // Section 4: Notifications
-        SettingsSectionGroup(title = strings.settingsNotificationsSection) {
+        SettingsSectionGroup(
+            title = strings.settingsNotificationsSection,
+            modifier = Modifier.m3StaggeredEntrance(3)
+        ) {
             ListItem(
                 headlineContent = { Text(strings.notificationCategories) },
                 supportingContent = {
@@ -786,7 +794,10 @@ fun SettingsScreen(
         }
 
         // Section 5: Storage & Sharing
-        SettingsSectionGroup(title = strings.settingsStorageSharingSection) {
+        SettingsSectionGroup(
+            title = strings.settingsStorageSharingSection,
+            modifier = Modifier.m3StaggeredEntrance(4)
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -863,86 +874,23 @@ fun SettingsScreen(
                     .clickable { showGuestPromptDialog = true }
                     .testTag("settings_guest_row")
             )
-        }
-
-        // Section 6: Server & Administration
-        SettingsSectionGroup(title = strings.settingsServerAdminSection) {
-            ListItem(
-                headlineContent = { Text("Self-Host Server & Setup") },
-                supportingContent = { Text("Connect URL, pair devices, or view Docker instructions") },
-                leadingContent = { Icon(Icons.Filled.Dns, contentDescription = null) },
-                trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null) },
-                colors = itemColors,
-                modifier = Modifier
-                    .clickable { onOpenServerHub() }
-                    .testTag("settings_server_hub_row")
-            )
-
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
+            val lruLabel = when (cfg.lruCacheLimitBytes) {
+                0L -> "Unlimited"
+                128L * 1024L * 1024L -> "128 MB"
+                256L * 1024L * 1024L -> "256 MB"
+                512L * 1024L * 1024L -> "512 MB"
+                1024L * 1024L * 1024L -> "1 GB"
+                2048L * 1024L * 1024L -> "2 GB"
+                else -> formatBytes(cfg.lruCacheLimitBytes)
+            }
+            var showLruDialog by remember { mutableStateOf(false) }
+
             ListItem(
-                headlineContent = { Text("Background Sync Queue (${uiState.pendingSyncCount})") },
+                headlineContent = { Text("Offline storage limit") },
                 supportingContent = {
-                    Text(
-                        if (isSelfHosted) "Inspect pending uploads and retry failed items"
-                        else "Connect a server to sync across devices"
-                    )
-                },
-                leadingContent = {
-                    Icon(
-                        imageVector = if (isSelfHosted) Icons.Filled.CloudDone else Icons.Filled.Sync,
-                        contentDescription = null
-                    )
-                },
-                trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null) },
-                colors = itemColors,
-                modifier = Modifier
-                    .clickable { onOpenSyncQueue() }
-                    .testTag("settings_sync_queue_row")
-            )
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-            ListItem(
-                headlineContent = { Text("Download Server Bundle (ZIP)") },
-                supportingContent = { Text("Save pocketdrive-server.zip for Linux ARM64 & x64") },
-                leadingContent = { Icon(Icons.Filled.Download, contentDescription = null) },
-                trailingContent = {
-                    IconButton(
-                        onClick = onShareServerZip,
-                        modifier = Modifier.testTag("settings_share_zip_btn")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Share,
-                            contentDescription = "Share server ZIP bundle"
-                        )
-                    }
-                },
-                colors = itemColors,
-                modifier = Modifier
-                    .clickable { onDownloadServerToDownloads() }
-                    .testTag("settings_download_zip_row")
-            )
-        }
-
-        // Section 7: Cache, Security & Blueprint
-        val lruLabel = when (cfg.lruCacheLimitBytes) {
-            0L -> "Unlimited"
-            128L * 1024L * 1024L -> "128 MB"
-            256L * 1024L * 1024L -> "256 MB"
-            512L * 1024L * 1024L -> "512 MB"
-            1024L * 1024L * 1024L -> "1 GB"
-            2048L * 1024L * 1024L -> "2 GB"
-            else -> formatBytes(cfg.lruCacheLimitBytes)
-        }
-        var showLruDialog by remember { mutableStateOf(false) }
-        var showFilesOriginDialog by remember { mutableStateOf(false) }
-
-        SettingsSectionGroup(title = "Cache, Security & Blueprint") {
-            ListItem(
-                headlineContent = { Text("Offline cache cap (LRU)") },
-                supportingContent = {
-                    Text("$lruLabel · ${formatBytes(evictableCacheBytes)} evictable (pinned & unsynced files stay safe)")
+                    Text("$lruLabel · ${formatBytes(evictableCacheBytes)} can be cleared safely")
                 },
                 leadingContent = { Icon(Icons.Filled.CleaningServices, contentDescription = null) },
                 trailingContent = {
@@ -962,155 +910,103 @@ fun SettingsScreen(
                     .testTag("settings_lru_cache_row")
             )
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            if (showLruDialog) {
+                val lruOptions = listOf(
+                    128L * 1024L * 1024L to "128 MB",
+                    256L * 1024L * 1024L to "256 MB",
+                    512L * 1024L * 1024L to "512 MB (Recommended)",
+                    1024L * 1024L * 1024L to "1 GB",
+                    2048L * 1024L * 1024L to "2 GB",
+                    0L to "Unlimited"
+                )
+                AlertDialog(
+                    onDismissRequest = { showLruDialog = false },
+                    title = { Text("Offline storage limit") },
+                    text = {
+                        Column {
+                            lruOptions.forEach { (bytes, label) ->
+                                ListItem(
+                                    headlineContent = { Text(label) },
+                                    leadingContent = {
+                                        RadioButton(
+                                            selected = cfg.lruCacheLimitBytes == bytes,
+                                            onClick = {
+                                                onLruCacheLimitChange(bytes)
+                                                showLruDialog = false
+                                            }
+                                        )
+                                    },
+                                    colors = itemColors,
+                                    modifier = Modifier.clickable {
+                                        onLruCacheLimitChange(bytes)
+                                        showLruDialog = false
+                                    }
+                                )
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { showLruDialog = false }) { Text("Cancel") }
+                    }
+                )
+            }
+        }
 
+        // Section 6: Sync & Connection
+        SettingsSectionGroup(
+            title = strings.settingsServerAdminSection,
+            modifier = Modifier.m3StaggeredEntrance(5)
+        ) {
             ListItem(
-                headlineContent = { Text("Separate files origin URL") },
+                headlineContent = { Text("Account & Sign In") },
                 supportingContent = {
                     Text(
-                        cfg.filesOriginUrl.ifBlank {
-                            "Not set (uses primary server origin). Example: https://files.example.com"
-                        }
+                        if (isSelfHosted) "Signed in as @${cfg.username}"
+                        else "Sign in to sync your files across devices"
                     )
                 },
-                leadingContent = { Icon(Icons.Filled.Security, contentDescription = null) },
+                leadingContent = { Icon(Icons.Filled.ManageAccounts, contentDescription = null) },
                 trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null) },
                 colors = itemColors,
                 modifier = Modifier
-                    .clickable { showFilesOriginDialog = true }
-                    .testTag("settings_files_origin_row")
+                    .clickable { onOpenServerHub() }
+                    .testTag("settings_server_hub_row")
             )
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
             ListItem(
-                headlineContent = { Text("Signed download URLs") },
-                supportingContent = { Text("Prefer short-lived presigned URLs when supported by server") },
-                leadingContent = { Icon(Icons.Filled.VerifiedUser, contentDescription = null) },
-                trailingContent = {
-                    Switch(
-                        checked = cfg.signedUrlsEnabled,
-                        onCheckedChange = { onSignedUrlsChange(it) },
-                        modifier = Modifier.testTag("settings_signed_urls_switch")
+                headlineContent = { Text("Background Sync Queue (${uiState.pendingSyncCount})") },
+                supportingContent = {
+                    Text(
+                        if (isSelfHosted) "Inspect pending uploads and retry failed items"
+                        else "Sign in to sync across devices"
                     )
                 },
-                colors = itemColors,
-                modifier = Modifier.clickable { onSignedUrlsChange(!cfg.signedUrlsEnabled) }
-            )
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-            ListItem(
-                headlineContent = { Text("Strict MIME sniffing") },
-                supportingContent = { Text("Downgrade active/spoofed HTML, SVG & JS uploads to octet-stream") },
-                leadingContent = { Icon(Icons.Filled.Lock, contentDescription = null) },
-                trailingContent = {
-                    Switch(
-                        checked = cfg.mimeSniffingStrict,
-                        onCheckedChange = { onMimeSniffingStrictChange(it) },
-                        modifier = Modifier.testTag("settings_mime_sniffing_switch")
+                leadingContent = {
+                    Icon(
+                        imageVector = if (isSelfHosted) Icons.Filled.CloudDone else Icons.Filled.Sync,
+                        contentDescription = null
                     )
                 },
-                colors = itemColors,
-                modifier = Modifier.clickable { onMimeSniffingStrictChange(!cfg.mimeSniffingStrict) }
-            )
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-            ListItem(
-                headlineContent = { Text("Change feed cursor") },
-                supportingContent = { Text("Cursor #${cfg.changeFeedCursor} · Ready for Rust WebSocket sync") },
-                leadingContent = { Icon(Icons.Filled.Sync, contentDescription = null) },
-                colors = itemColors
-            )
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-            ListItem(
-                headlineContent = { Text("Rust Blueprint Specification") },
-                supportingContent = { Text("View architecture spec for chunked Rust monolith & Web SPA") },
-                leadingContent = { Icon(Icons.Filled.Terminal, contentDescription = null) },
                 trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null) },
                 colors = itemColors,
                 modifier = Modifier
-                    .clickable { onOpenRustSpec() }
-                    .testTag("settings_rust_spec_row")
+                    .clickable { onOpenSyncQueue() }
+                    .testTag("settings_sync_queue_row")
             )
-        }
 
-        if (showLruDialog) {
-            val lruOptions = listOf(
-                128L * 1024L * 1024L to "128 MB",
-                256L * 1024L * 1024L to "256 MB",
-                512L * 1024L * 1024L to "512 MB (Recommended)",
-                1024L * 1024L * 1024L to "1 GB",
-                2048L * 1024L * 1024L to "2 GB",
-                0L to "Unlimited"
-            )
-            AlertDialog(
-                onDismissRequest = { showLruDialog = false },
-                title = { Text("Offline cache cap (LRU)") },
-                text = {
-                    Column {
-                        lruOptions.forEach { (bytes, label) ->
-                            ListItem(
-                                headlineContent = { Text(label) },
-                                leadingContent = {
-                                    RadioButton(
-                                        selected = cfg.lruCacheLimitBytes == bytes,
-                                        onClick = {
-                                            onLruCacheLimitChange(bytes)
-                                            showLruDialog = false
-                                        }
-                                    )
-                                },
-                                colors = itemColors,
-                                modifier = Modifier.clickable {
-                                    onLruCacheLimitChange(bytes)
-                                    showLruDialog = false
-                                }
-                            )
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = { showLruDialog = false }) { Text("Cancel") }
-                }
-            )
-        }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-        if (showFilesOriginDialog) {
-            var draftOrigin by remember(cfg.filesOriginUrl) { mutableStateOf(cfg.filesOriginUrl) }
-            AlertDialog(
-                onDismissRequest = { showFilesOriginDialog = false },
-                title = { Text("Separate files origin") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "Optional isolated domain for serving user files with sandbox CSP (leave blank to use primary server).",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        OutlinedTextField(
-                            value = draftOrigin,
-                            onValueChange = { draftOrigin = it },
-                            label = { Text("https://files.example.com") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                },
-                confirmButton = {
-                    Button(onClick = {
-                        onFilesOriginUrlChange(draftOrigin.trim())
-                        showFilesOriginDialog = false
-                    }) {
-                        Text("Save")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showFilesOriginDialog = false }) { Text("Cancel") }
-                }
+            ListItem(
+                headlineContent = { Text("Open PocketDrive Web") },
+                supportingContent = { Text("Create an account or manage your files in the browser") },
+                leadingContent = { Icon(Icons.Filled.Public, contentDescription = null) },
+                trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null) },
+                colors = itemColors,
+                modifier = Modifier
+                    .clickable { onOpenWebDrive() }
+                    .testTag("settings_open_web_row")
             )
         }
 

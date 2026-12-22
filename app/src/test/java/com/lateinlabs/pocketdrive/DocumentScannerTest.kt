@@ -125,31 +125,30 @@ class DocumentScannerTest {
     }
 
     @Test
-    fun serverHubScreen_displaysGrpcSyncCardReplacingWebDav() {
+    fun serverHubScreen_showsConsumerSignInWithoutSelfHosting() {
         composeRule.setContent {
             PocketDriveTheme {
                 ServerHubScreen(
                     uiState = DriveUiState(),
-                    composeYamlPreview = "services:\n  pocketdrive:\n    ports:\n      - \"8443:8443\"",
                     onBack = {},
-                    onConnectManual = { _, _, _, _, _ -> },
+                    onSignIn = { _, _ -> },
+                    onOpenBrowserAuth = {},
+                    onSignInWithCode = {},
                     onScanQrClick = {},
+                    onOpenWebDrive = {},
                     onDisconnect = {},
                     onSwitchLocalVault = {},
-                    onSyncNow = {},
-                    onSaveToDownloadsClick = {},
-                    onShareZipClick = {},
-                    onSaveAsZipClick = {},
-                    onCopyComposeSnippet = {}
+                    onSyncNow = {}
                 )
             }
         }
 
-        composeRule.onNodeWithTag("server_grpc_card").assertIsDisplayed()
-        composeRule.onNodeWithTag("grpc_header_badge").assertIsDisplayed()
-        composeRule.onNodeWithTag("copy_grpc_endpoint_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("ping_grpc_button").assertIsDisplayed()
-        composeRule.onNodeWithText("gRPC Bidirectional Sync").assertIsDisplayed()
+        composeRule.onNodeWithTag("server_username_input").assertIsDisplayed()
+        composeRule.onNodeWithTag("server_password_input").assertIsDisplayed()
+        composeRule.onNodeWithTag("server_connect_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("open_browser_auth_button").assertIsDisplayed()
+        composeRule.onNodeWithText("Create Account in Browser").assertIsDisplayed()
+        composeRule.onNodeWithText("Download Self-Hosted Server").assertDoesNotExist()
         composeRule.onNodeWithText("Desktop WebDAV Mount").assertDoesNotExist()
     }
 }

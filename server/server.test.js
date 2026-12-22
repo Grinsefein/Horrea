@@ -49,12 +49,20 @@ function installOfflineShimsIfNeeded() {
       const app = (req, res) => {
         const parsedUrl = new URL(req.url, 'http://localhost');
         req.path = parsedUrl.pathname;
+        req.originalUrl = req.url;
         req.query = Object.fromEntries(parsedUrl.searchParams.entries());
         req.params = {};
         req.protocol = 'http';
 
         res.status = (code) => { res.statusCode = code; return res; };
         res.setHeader = res.setHeader.bind(res);
+        res.redirect = (statusOrUrl, maybeUrl) => {
+          const code = typeof statusOrUrl === 'number' ? statusOrUrl : 302;
+          const target = typeof statusOrUrl === 'number' ? maybeUrl : statusOrUrl;
+          res.statusCode = code;
+          if (!res.headersSent) res.setHeader('Location', String(target || '/'));
+          res.end();
+        };
         res.json = (data) => {
           if (!res.headersSent) res.setHeader('Content-Type', 'application/json; charset=utf-8');
           res.end(JSON.stringify(data));
@@ -1354,6 +1362,147 @@ test('gRPC HTTP/2 server, bidi SyncStream, gRPC-Web bridge, and dashboard badge 
     h2Client.close();
     await srvMod.stopGrpcServer();
   }
+});
+
+test('browser-only registration, email/username login, logout revocation, rate limit, and PKCE app challenge', async () => {
+  // 1) Status advertises browser_only mode
+  const statusRes = await fetch(`${baseUrl}/api/v1/auth/status`);
+  assert.equal(statusRes.status, 200);
+  const statusJson = await statusRes.json();
+  assert.equal(statusJson.registrationMode, 'browser_only');
+  assert.ok(String(statusJson.browserAuthUrl).endsWith('/auth/app'));
+
+  // 2) Android client header is blocked from direct registration
+  const androidReg = await fetch(`${baseUrl}/api/v1/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-PocketDrive-Client': 'android' },
+    body: JSON.stringify({ username: 'blocked_app_user', password: 'strong-password-123' })
+  });
+  assert.equal(androidReg.status, 403);
+
+  // 3) Browser redirect for /auth/app preserves query params
+  const authRedirect = await fetch(`${baseUrl}/auth/app?code_challenge=abc&state=xyz`, { redirect: 'manual' });
+  assert.equal(authRedirect.status, 302);
+  assert.equal(authRedirect.headers.get('location'), '/?code_challenge=abc&state=xyz');
+
+  // 4) Browser registration with email succeeds on /api/v1/auth/register
+  const webReg = await fetch(`${baseUrl}/api/v1/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-PocketDrive-Client': 'web' },
+    body: JSON.stringify({ email: 'maya@example.com', password: 'strong-password-123' })
+  });
+  assert.equal(webReg.status, 201);
+  const webUser = await webReg.json();
+  assert.equal(webUser.user.email, 'maya@example.com');
+
+  // 5) Login works via email and /api/v1/auth/me returns the user
+  const loginRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-PocketDrive-Client': 'android' },
+    body: JSON.stringify({ identifier: 'maya@example.com', password: 'strong-password-123' })
+  });
+  assert.equal(loginRes.status, 200);
+  const loginJson = await loginRes.json();
+  const meRes = await fetch(`${baseUrl}/api/v1/auth/me`, {
+    headers: { Authorization: `Bearer ${loginJson.token}` }
+  });
+  assert.equal(meRes.status, 200);
+  assert.equal((await meRes.json()).user.email, 'maya@example.com');
+
+  // 6) Logout revokes token immediately
+  const logoutRes = await fetch(`${baseUrl}/api/v1/auth/logout`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${loginJson.token}` }
+  });
+  assert.equal(logoutRes.status, 200);
+  const meAfterLogout = await fetch(`${baseUrl}/api/v1/auth/me`, {
+    headers: { Authorization: `Bearer ${loginJson.token}` }
+  });
+  assert.equal(meAfterLogout.status, 401);
+
+  // 7) PKCE app challenge approve -> wrong verifier rejected -> valid verifier succeeds -> replay rejected
+  const cryptoMod = await import('node:crypto');
+  const verifier = cryptoMod.randomBytes(32).toString('base64url');
+  const challenge = cryptoMod.createHash('sha256').update(verifier).digest('base64url');
+  const state = cryptoMod.randomBytes(16).toString('base64url');
+
+  const approveRes = await fetch(`${baseUrl}/api/v1/auth/app-challenge/approve`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${webUser.token}`,
+      'X-PocketDrive-Client': 'web'
+    },
+    body: JSON.stringify({ codeChallenge: challenge, state })
+  });
+  assert.equal(approveRes.status, 201);
+  const approved = await approveRes.json();
+  assert.ok(approved.deepLink.startsWith('pocketdrive://auth/callback?'));
+  assert.match(approved.displayCode, /^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+
+  const wrongVerifier = await fetch(`${baseUrl}/api/v1/auth/app-challenge/exchange`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-PocketDrive-Client': 'android' },
+    body: JSON.stringify({ code: approved.code, codeVerifier: 'wrong-verifier-value', state })
+  });
+  assert.equal(wrongVerifier.status, 401);
+
+  // Fresh challenge for valid PKCE exchange + replay protection
+  const approveRes2 = await fetch(`${baseUrl}/api/v1/auth/app-challenge/approve`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${webUser.token}`,
+      'X-PocketDrive-Client': 'web'
+    },
+    body: JSON.stringify({ codeChallenge: challenge, state })
+  });
+  assert.equal(approveRes2.status, 201);
+  const approved2 = await approveRes2.json();
+
+  const okExchange = await fetch(`${baseUrl}/api/v1/auth/app-challenge/exchange`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-PocketDrive-Client': 'android' },
+    body: JSON.stringify({ code: approved2.code, codeVerifier: verifier, state })
+  });
+  assert.equal(okExchange.status, 200);
+  const exchangedJson = await okExchange.json();
+  assert.equal(exchangedJson.user.email, 'maya@example.com');
+
+  const replayExchange = await fetch(`${baseUrl}/api/v1/auth/app-challenge/exchange`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-PocketDrive-Client': 'android' },
+    body: JSON.stringify({ code: approved2.code, codeVerifier: verifier, state })
+  });
+  assert.equal(replayExchange.status, 401);
+
+  // 8) Short displayCode redemption works via pair-exchange
+  const pairTokenRes = await fetch(`${baseUrl}/api/v1/auth/pair-token`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${webUser.token}` }
+  });
+  assert.equal(pairTokenRes.status, 200);
+  const pairToken = await pairTokenRes.json();
+  assert.match(pairToken.displayCode, /^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+  const shortExchange = await fetch(`${baseUrl}/api/v1/auth/pair-exchange`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-PocketDrive-Client': 'android' },
+    body: JSON.stringify({ pairCode: pairToken.displayCode.toLowerCase() })
+  });
+  assert.equal(shortExchange.status, 200);
+  assert.equal((await shortExchange.json()).user.email, 'maya@example.com');
+
+  // 9) Login brute-force rate limit triggers 429 after repeated failures
+  let lastStatus = 0;
+  for (let i = 0; i < 11; i++) {
+    const bad = await fetch(`${baseUrl}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'maya@example.com', password: 'wrong-password' })
+    });
+    lastStatus = bad.status;
+  }
+  assert.equal(lastStatus, 429);
 });
 
 

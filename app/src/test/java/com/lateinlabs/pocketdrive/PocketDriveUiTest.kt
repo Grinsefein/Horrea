@@ -139,7 +139,7 @@ class PocketDriveUiTest {
             composeRule.onAllNodes(androidx.compose.ui.test.hasTestTag("drawer_sync_queue")).fetchSemanticsNodes().size
         )
 
-        // Open Settings from drawer, then open Self-Host Server & Setup
+        // Open Settings from drawer, then open Account & Sign In
         composeRule.onNodeWithTag("drawer_settings").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("settings_screen").assertIsDisplayed()
@@ -147,10 +147,11 @@ class PocketDriveUiTest {
         composeRule.onNodeWithTag("settings_server_hub_row").performScrollTo().performClick()
         composeRule.waitForIdle()
 
-        composeRule.onNodeWithText("Download Self-Hosted Server").assertIsDisplayed()
-        composeRule.onNodeWithTag("save_downloads_zip_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("share_server_zip_button").assertIsDisplayed()
-        composeRule.onNodeWithContentDescription("Self-hosted server illustration").assertIsDisplayed()
+        composeRule.onNodeWithText("Sign in to PocketDrive").assertIsDisplayed()
+        composeRule.onNodeWithTag("open_browser_auth_button").assertIsDisplayed()
+        composeRule.onNodeWithText("Create Account in Browser").assertIsDisplayed()
+        composeRule.onNodeWithText("Download Self-Hosted Server").assertDoesNotExist()
+        composeRule.onNodeWithTag("server_url_input").assertDoesNotExist()
     }
 
     @Test

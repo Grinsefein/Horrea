@@ -36,14 +36,20 @@ interface DriveApiService {
     @GET("api/v1/auth/status")
     suspend fun authStatus(): AuthStatusResponse
 
-    @POST("api/v1/auth/register")
-    suspend fun register(@Body body: AuthRequest): AuthResponse
-
     @POST("api/v1/auth/login")
     suspend fun login(@Body body: AuthRequest): AuthResponse
 
-    @POST("api/auth/pair-exchange")
+    @GET("api/v1/auth/me")
+    suspend fun me(): MeResponse
+
+    @POST("api/v1/auth/logout")
+    suspend fun logout(): LogoutResponse
+
+    @POST("api/v1/auth/pair-exchange")
     suspend fun exchangePairCode(@Body body: PairExchangeRequest): AuthResponse
+
+    @POST("api/v1/auth/app-challenge/exchange")
+    suspend fun exchangeAppChallenge(@Body body: AppChallengeExchangeRequest): AuthResponse
 
     @GET("api/quota")
     suspend fun getQuota(): QuotaResponse
@@ -203,6 +209,7 @@ object DriveApiClientFactory {
             .writeTimeout(180, TimeUnit.SECONDS)
             .addInterceptor { chain ->
                 val builder = chain.request().newBuilder()
+                    .header("X-PocketDrive-Client", "android")
                 if (authToken.isNotBlank()) {
                     builder.header("Authorization", "Bearer $authToken")
                 }

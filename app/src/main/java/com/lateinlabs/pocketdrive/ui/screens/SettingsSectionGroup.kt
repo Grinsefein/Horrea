@@ -110,9 +110,13 @@ import com.lateinlabs.pocketdrive.ui.theme.rememberDriveHapticFeedback
 @Composable
 internal fun SettingsSectionGroup(
     title: String,
+    modifier: Modifier = Modifier,
     content: @Composable () -> Unit
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
         Text(
             text = title,
             style = MaterialTheme.typography.labelLarge,

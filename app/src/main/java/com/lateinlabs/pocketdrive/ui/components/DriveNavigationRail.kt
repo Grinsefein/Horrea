@@ -200,7 +200,7 @@ fun DriveNavigationDrawerContent(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = if (isSelfHosted) "Self-Hosted · ${uiState.config.serverUrl}" else "Local Vault Mode",
+                        text = if (isSelfHosted) "Cloud Sync · @${uiState.config.username}" else "Local Vault Mode",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,

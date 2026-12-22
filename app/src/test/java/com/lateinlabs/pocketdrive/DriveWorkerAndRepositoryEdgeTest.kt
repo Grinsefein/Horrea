@@ -183,7 +183,7 @@ class DriveWorkerAndRepositoryEdgeTest {
             ex.requestBody.use { it.readBytes() }
             requests += "${ex.requestMethod} ${ex.requestURI.path}"
             when {
-                ex.requestURI.path == "/api/auth/pair-exchange" ->
+                ex.requestURI.path == "/api/v1/auth/pair-exchange" ->
                     ex.sendJson(200, """{"token":"qr-jwt","user":{"id":"u1","username":"qruser","displayName":"QR User","role":"admin"}}""")
                 ex.requestURI.path == "/api/shares" ->
                     ex.sendJson(201, """{"id":"s1","fileId":"${localNote.id}","token":"pub-1","publicUrl":"http://srv/s/pub-1","createdAt":100}""")
@@ -408,9 +408,9 @@ class DriveWorkerAndRepositoryEdgeTest {
             val path = ex.requestURI.path
             val bodyText = ex.requestBody.use { it.readBytes() }.toString(Charsets.UTF_8)
             when {
-                path == "/api/health" ->
+                path == "/api/v1/health" ->
                     ex.sendJson(200, """{"ok":true,"name":"PocketDrive"}""")
-                path == "/api/auth/login" -> {
+                path == "/api/v1/auth/login" -> {
                     val req = JSONObject(bodyText)
                     val user = req.getString("username")
                     ex.sendJson(
@@ -431,7 +431,7 @@ class DriveWorkerAndRepositoryEdgeTest {
 
         // First-time pair as Alice preserves pre-existing local note
         val localNote = repo.createTextNote("LocalDraft", "draft", null)
-        assertTrue(repo.connectWithCredentials(baseUrl, "alice", "pass1234", isRegister = false, adminPasscode = null).isSuccess)
+        assertTrue(repo.connectWithCredentials(baseUrl, "alice", "pass1234").isSuccess)
         assertEquals("alice", repo.prefs.getConfig().username)
         assertNotNull(db.driveDao().getById(localNote.id))
 
@@ -439,7 +439,7 @@ class DriveWorkerAndRepositoryEdgeTest {
         val aliceSecret = repo.createTextNote("AliceSecret", "top secret", null)
 
         // Sign in as Bob -> wipes Alice's workspace & files cleanly so Bob never sees Alice's data
-        assertTrue(repo.connectWithCredentials(baseUrl, "bob", "pass5678", isRegister = false, adminPasscode = null).isSuccess)
+        assertTrue(repo.connectWithCredentials(baseUrl, "bob", "pass5678").isSuccess)
         assertEquals("bob", repo.prefs.getConfig().username)
         assertEquals(2, repo.prefs.getConfig().savedAccounts.size)
         assertNull(db.driveDao().getById(aliceSecret.id))

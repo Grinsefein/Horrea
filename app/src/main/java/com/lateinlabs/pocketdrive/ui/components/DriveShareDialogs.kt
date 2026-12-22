@@ -176,9 +176,9 @@ fun ShareLinkDialog(
                 if (!isSelfHosted) {
                     Text(
                         text = if (item.isFolder) {
-                            "Connect a Self-Hosted Server to generate a public guest folder link."
+                            "Sign in to PocketDrive to generate a public guest folder link."
                         } else {
-                            "Connect a Self-Hosted Server to generate web share links, or send a file copy directly."
+                            "Sign in to PocketDrive to generate web share links, or send a file copy directly."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -201,7 +201,7 @@ fun ShareLinkDialog(
                     ) {
                         Icon(Icons.Filled.Dns, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
-                        Text("Connect Self-Hosted Server")
+                        Text("Sign In to PocketDrive")
                     }
                 } else if (shareUrl == null) {
                     if (isReadOnly) {
